@@ -32,6 +32,8 @@ The companion talks to one server: the ForeverLogged site it is linked to (`http
 - its access token with every request;
 - the raid signups you made in game (character name, raid, status).
 
+The full privacy policy of the site, the addon and this app is at <https://forever-logged.jefdev.nl/privacy>.
+
 It reads only the addon's own saved variables file and writes only the addon's own data file. It has no analytics, telemetry or auto-update. This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
 
 ## Build it yourself
