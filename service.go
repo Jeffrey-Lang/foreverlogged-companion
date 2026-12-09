@@ -10,19 +10,35 @@ import (
 
 // Companion is what the window can ask of the program.
 type Companion struct {
-	engine *core.Engine
-	app    *application.App
+	engine  *core.Engine
+	app     *application.App
+	updater *updater
 }
 
 // View is the state the window draws.
 type View struct {
 	State     core.State `json:"state"`
 	Autostart bool       `json:"autostart"`
+	// AutoUpdate: install new versions without asking.
+	AutoUpdate bool `json:"autoUpdate"`
+	// Update is the newer version that was found, if any.
+	Update string `json:"update"`
+	// Updating: that version is being downloaded and installed right now.
+	Updating bool `json:"updating"`
+	// CanUpdate is false when the program sits somewhere it cannot replace itself.
+	CanUpdate bool `json:"canUpdate"`
 }
 
 func (c *Companion) View() View {
-	return View{State: c.engine.State(), Autostart: autostartEnabled()}
+	auto, _, _ := c.engine.Prefs()
+	version, busy, _, can := c.updater.state()
+	return View{State: c.engine.State(), Autostart: autostartEnabled(), AutoUpdate: auto, Update: version, Updating: busy, CanUpdate: can}
 }
+
+func (c *Companion) SetAutoUpdate(on bool) { c.engine.SetAutoUpdate(on) }
+
+// InstallUpdate installs the version that was found and restarts.
+func (c *Companion) InstallUpdate() { go c.updater.install() }
 
 func (c *Companion) Link()       { c.engine.Link() }
 func (c *Companion) CancelLink() { c.engine.CancelLink() }

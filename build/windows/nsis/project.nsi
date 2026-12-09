@@ -30,6 +30,16 @@ Unicode true
 ####
 ## !define REQUEST_EXECUTION_LEVEL "admin"            # Default "admin"  see also https://nsis.sourceforge.io/Docs/Chapter4.html
 ## !define WAILS_INSTALL_SCOPE     "user"             # Default "machine" - set to "user" for per-user install ($LOCALAPPDATA) without UAC prompt
+# The companion installs for the current user only: no administrator prompt, and it can update itself.
+!ifndef WAILS_INSTALL_SCOPE
+    !define WAILS_INSTALL_SCOPE "user"
+!endif
+!ifndef REQUEST_EXECUTION_LEVEL
+    !define REQUEST_EXECUTION_LEVEL "user"
+!endif
+!define RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
+!define RUN_NAME "ForeverLogged"
+
 ####
 ## Include the wails tools
 ####
@@ -54,12 +64,12 @@ ManifestDPIAware true
 !define MUI_ICON "..\icon.ico"
 !define MUI_UNICON "..\icon.ico"
 # !define MUI_WELCOMEFINISHPAGE_BITMAP "resources\leftimage.bmp" #Include this to add a bitmap on the left side of the Welcome Page. Must be a size of 164x314
-!define MUI_FINISHPAGE_NOAUTOCLOSE # Wait on the INSTFILES page so the user can take a look into the details of the installation steps
+!define MUI_FINISHPAGE_RUN "$INSTDIR\${PRODUCT_EXECUTABLE}"
+!define MUI_FINISHPAGE_RUN_TEXT "Start ForeverLogged"
 !define MUI_ABORTWARNING # This will warn the user if they exit from the installer.
 
 !insertmacro MUI_PAGE_WELCOME # Welcome to the installer page.
 # !insertmacro MUI_PAGE_LICENSE "resources\eula.txt" # Adds a EULA page to the installer
-!insertmacro MUI_PAGE_DIRECTORY # In which folder install page.
 !insertmacro MUI_PAGE_INSTFILES # Installing page.
 !insertmacro MUI_PAGE_FINISH # Finished installation page.
 
@@ -72,16 +82,31 @@ ManifestDPIAware true
 #!finalize 'signtool --file "%1"'
 
 Name "${INFO_PRODUCTNAME}"
-OutFile "..\..\..\bin\${INFO_PROJECTNAME}-${ARCH}-installer.exe" # Name of the installer's file.
+OutFile "..\..\..\bin\ForeverLogged-Companion-Setup.exe" # Name of the installer's file.
 !if "${WAILS_INSTALL_SCOPE}" == "user"
     InstallDir "$LOCALAPPDATA\Programs\${INFO_PRODUCTNAME}"
 !else
     InstallDir "$PROGRAMFILES64\${INFO_COMPANYNAME}\${INFO_PRODUCTNAME}"
 !endif
-ShowInstDetails show # This will always show the installation details.
 
 Function .onInit
    !insertmacro wails.checkArchitecture
+   # A running companion would keep its file locked. It also runs this installer itself, silently, to update.
+   nsExec::Exec 'taskkill /F /IM "${PRODUCT_EXECUTABLE}"'
+   Pop $0
+   Sleep 800
+FunctionEnd
+
+# After a silent install (an update) the companion comes back in the background.
+Function .onInstSuccess
+   IfSilent 0 +2
+   Exec '"$INSTDIR\${PRODUCT_EXECUTABLE}" --hidden'
+FunctionEnd
+
+Function un.onInit
+   nsExec::Exec 'taskkill /F /IM "${PRODUCT_EXECUTABLE}"'
+   Pop $0
+   Sleep 800
 FunctionEnd
 
 Section
@@ -89,12 +114,24 @@ Section
 
     !insertmacro wails.webview2runtime
 
+    # A first install turns on starting with Windows, in the background. On an update the
+    # choice made in the companion's Settings stays as it is.
+    ReadRegStr $1 HKCU "${UNINST_KEY}" "DisplayName"
+
     SetOutPath $INSTDIR
     
     !insertmacro wails.files
 
     CreateShortcut "$SMPROGRAMS\${INFO_PRODUCTNAME}.lnk" "$INSTDIR\${PRODUCT_EXECUTABLE}"
-    CreateShortCut "$DESKTOP\${INFO_PRODUCTNAME}.lnk" "$INSTDIR\${PRODUCT_EXECUTABLE}"
+
+    ${If} $1 == ""
+        WriteRegStr HKCU "${RUN_KEY}" "${RUN_NAME}" '"$INSTDIR\${PRODUCT_EXECUTABLE}" --hidden'
+    ${Else}
+        ReadRegStr $2 HKCU "${RUN_KEY}" "${RUN_NAME}"
+        ${If} $2 != ""
+            WriteRegStr HKCU "${RUN_KEY}" "${RUN_NAME}" '"$INSTDIR\${PRODUCT_EXECUTABLE}" --hidden'
+        ${EndIf}
+    ${EndIf}
 
     !insertmacro wails.associateFiles
     !insertmacro wails.associateCustomProtocols
@@ -110,7 +147,7 @@ Section "uninstall"
     RMDir /r $INSTDIR
 
     Delete "$SMPROGRAMS\${INFO_PRODUCTNAME}.lnk"
-    Delete "$DESKTOP\${INFO_PRODUCTNAME}.lnk"
+    DeleteRegValue HKCU "${RUN_KEY}" "${RUN_NAME}"
 
     !insertmacro wails.unassociateFiles
     !insertmacro wails.unassociateCustomProtocols

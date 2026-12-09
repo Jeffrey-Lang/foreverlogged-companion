@@ -27,17 +27,22 @@ jobs:
           node-version: 22
       - name: Install Wails
         run: go install github.com/wailsapp/wails/v3/cmd/wails3@${{ env.WAILS_VERSION }}
-      - name: Build
-        run: wails3 task windows:build ARCH=amd64
-      - name: Name the program
+      - name: Install NSIS
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) { choco install nsis -y --no-progress }
+          "C:\Program Files (x86)\NSIS" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Build the installer
+        run: wails3 task windows:package ARCH=amd64 INSTALL_SCOPE=user
+      - name: Collect
         shell: bash
-        run: mkdir -p out && cp bin/ForeverLogged.exe out/ForeverLogged-Companion.exe
-      - name: Upload unsigned program
+        run: mkdir -p out && cp bin/ForeverLogged-Companion-Setup.exe out/
+      - name: Upload unsigned installer
         id: unsigned
         uses: actions/upload-artifact@v4
         with:
           name: windows-unsigned
-          path: out/ForeverLogged-Companion.exe
+          path: out/ForeverLogged-Companion-Setup.exe
       - name: Sign with SignPath
         if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
         uses: signpath/github-action-submit-signing-request@v3
@@ -49,14 +54,14 @@ jobs:
           github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
           wait-for-completion: true
           output-artifact-directory: signed
-      - name: Use the signed program
+      - name: Use the signed installer
         if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
         shell: bash
-        run: cp signed/ForeverLogged-Companion.exe out/ForeverLogged-Companion.exe
+        run: cp signed/ForeverLogged-Companion-Setup.exe out/ForeverLogged-Companion-Setup.exe
       - uses: actions/upload-artifact@v4
         with:
           name: windows
-          path: out/ForeverLogged-Companion.exe
+          path: out/ForeverLogged-Companion-Setup.exe
 
   macos:
     runs-on: macos-latest
@@ -87,10 +92,16 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist
+      # The companion checks a download against this list before it installs an update.
+      - name: Checksums
+        run: |
+          mkdir out
+          cp dist/windows/ForeverLogged-Companion-Setup.exe dist/macos/ForeverLogged-Companion-mac.zip out/
+          cd out && sha256sum ForeverLogged-Companion-Setup.exe ForeverLogged-Companion-mac.zip > checksums.txt && cat checksums.txt
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: >
           gh release create "${{ github.ref_name }}" --repo "${{ github.repository }}"
           --title "ForeverLogged Companion ${{ github.ref_name }}" --generate-notes
-          dist/windows/ForeverLogged-Companion.exe dist/macos/ForeverLogged-Companion-mac.zip
+          out/ForeverLogged-Companion-Setup.exe out/ForeverLogged-Companion-mac.zip out/checksums.txt

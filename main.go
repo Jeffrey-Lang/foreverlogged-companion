@@ -49,7 +49,25 @@ func main() {
 	if s := os.Getenv("FOREVERLOGGED_SERVER"); s != "" {
 		engine.SetServer(s)
 	}
-	service := &Companion{engine: engine}
+	up := &updater{engine: engine, quit: func() { app.Quit() }, onChange: func() {
+		if app != nil {
+			app.Event.Emit("state")
+		}
+	}}
+	service := &Companion{engine: engine, updater: up}
+
+	// First run: start with the computer from now on, in the background. After that the
+	// Settings tab decides. After an update, say so.
+	_, autostartSet, last := engine.Prefs()
+	if !autostartSet && stableLocation() {
+		_ = setAutostart(true)
+	}
+	if last != "" && last != core.Version {
+		engine.Note("ok", "Updated to version "+core.Version+".")
+	}
+	if stableLocation() || autostartSet {
+		engine.MarkStarted()
+	}
 
 	app = application.New(application.Options{
 		Name:        "ForeverLogged",
@@ -96,6 +114,7 @@ func main() {
 	tray.OnClick(show)
 
 	go engine.Run()
+	go up.run()
 	if err := app.Run(); err != nil {
 		log.Fatal(err)
 	}

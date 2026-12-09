@@ -54,6 +54,26 @@ function banner(s: State): [string, string, string, string, HTMLButtonElement[]]
     }
 }
 
+interface View { state: State; autostart: boolean; autoUpdate: boolean; update: string; updating: boolean; canUpdate: boolean }
+
+function renderUpdate(v: View) {
+    $("update").hidden = !v.update;
+    if (v.update) {
+        $("update-text").textContent = v.updating
+            ? "Installing version " + v.update + "… The companion restarts by itself."
+            : v.canUpdate
+                ? "Version " + v.update + " is available."
+                : "Version " + v.update + " is available. Move ForeverLogged to your Applications folder to update from here, or download it again.";
+        $("update-actions").replaceChildren(...(v.updating ? [] : v.canUpdate
+            ? [action("Install and restart", () => Companion.InstallUpdate(), true)]
+            : [action("Download", () => Companion.OpenSite("/addon#companion"))]));
+    }
+    ($("autoupdate") as HTMLInputElement).checked = v.autoUpdate;
+    $("update-line").textContent = v.canUpdate
+        ? "New versions are downloaded from GitHub and installed in the background."
+        : "This copy cannot replace itself where it is now. Move it to your Applications folder.";
+}
+
 function render(s: State, autostart: boolean) {
     const [look, sign, title, sub, buttons] = banner(s);
     $("badge").className = "badge " + look;
@@ -97,8 +117,9 @@ function render(s: State, autostart: boolean) {
 }
 
 async function refresh() {
-    const view = await Companion.View();
-    render(view.state as State, view.autostart);
+    const view = (await Companion.View()) as unknown as View;
+    render(view.state, view.autostart);
+    renderUpdate(view);
 }
 
 function selectTab(name: string) {
@@ -117,6 +138,10 @@ $("choose").addEventListener("click", () => void chooseFolder());
 $("unlink").addEventListener("click", () => void Companion.Unlink());
 $("quit").addEventListener("click", () => void Companion.Quit());
 $("help").addEventListener("click", (e) => { e.preventDefault(); void Companion.OpenSite("/addon#companion"); });
+$("autoupdate").addEventListener("change", async (e) => {
+    await Companion.SetAutoUpdate((e.target as HTMLInputElement).checked);
+    void refresh();
+});
 $("autostart").addEventListener("change", async (e) => {
     $("settings-note").textContent = await Companion.SetAutostart((e.target as HTMLInputElement).checked);
     void refresh();

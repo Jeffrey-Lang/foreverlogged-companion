@@ -70,6 +70,9 @@ ul { padding: 0; list-style: none; }
 .btn.danger:hover { background: #5a2320; border-color: #7a2f2a; }
 .btn:disabled { opacity: 0.5; cursor: default; }
 
+.update { display: flex; align-items: center; justify-content: space-between; gap: 12px; background: rgba(224, 176, 74, 0.12); border: 1px solid rgba(224, 176, 74, 0.45); border-radius: 6px; padding: 9px 12px 9px 16px; font-size: 13px; }
+.update[hidden] { display: none; }
+
 .code { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 18px; text-align: center; }
 .code[hidden] { display: none; }
 .code-label { color: var(--muted); font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; }

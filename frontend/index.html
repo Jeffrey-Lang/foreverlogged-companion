@@ -16,6 +16,10 @@
 </header>
 
 <main id="dashboard" class="page" role="tabpanel">
+    <section class="update" id="update" hidden>
+        <p id="update-text"></p>
+        <div id="update-actions"></div>
+    </section>
     <section class="banner" id="banner">
         <div class="badge" id="badge" aria-hidden="true"></div>
         <div class="banner-text">
@@ -56,6 +60,13 @@
             <p>Starts in the background, as an icon in the system tray.</p>
         </div>
         <label class="switch"><input type="checkbox" id="autostart"/><span></span></label>
+    </section>
+    <section class="panel setting">
+        <div>
+            <h2>Install updates automatically</h2>
+            <p id="update-line">New versions are downloaded from GitHub and installed in the background.</p>
+        </div>
+        <label class="switch"><input type="checkbox" id="autoupdate"/><span></span></label>
     </section>
     <section class="panel setting">
         <div>

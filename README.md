@@ -7,14 +7,14 @@ A WoW addon cannot reach the internet. The companion runs next to the game and d
 - **Site to game.** It fetches your guild's consumable list, teams and planned raids and writes them into the addon's folder (`Interface/AddOns/ForeverLogged/CompanionData.lua`). The game reads that file at login and at `/reload`.
 - **Game to site.** It reads the raid signups the addon saved (`ForeverLoggedOutbox` in the saved variables, which the game writes at `/reload` and logout) and sends them to the site.
 
-It has a dashboard that shows whether it is in sync, a settings tab, and an icon in the system tray: closing the window keeps it syncing in the background.
+It has a dashboard that shows whether it is in sync, a settings tab, and an icon in the system tray: closing the window keeps it syncing in the background. It starts with your computer, in the background, and keeps itself up to date; both can be turned off in its Settings.
 
 ## Download
 
 Get the latest version from the [releases page](https://github.com/Jeffrey-Lang/foreverlogged-companion/releases/latest), or from the [addon page of the site](https://forever-logged.jefdev.nl/addon), which also has the step-by-step guide.
 
-- **Windows 10 or newer:** `ForeverLogged-Companion.exe`. The window is drawn with Microsoft Edge WebView2, which Windows 11 has built in.
-- **macOS 12 or newer** (Intel and Apple silicon): `ForeverLogged-Companion-mac.zip`.
+- **Windows 10 or newer:** run `ForeverLogged-Companion-Setup.exe`. It installs for your user only, without an administrator prompt, adds a Start menu entry and installs Microsoft Edge WebView2 if your system lacks it. Remove it again under "Installed apps" in Windows.
+- **macOS 12 or newer** (Intel and Apple silicon): unpack `ForeverLogged-Companion-mac.zip` and move `ForeverLogged` to your Applications folder.
 
 ## How it works
 
@@ -26,7 +26,7 @@ The companion can read what your account can see of your guilds, and sign your o
 
 ## Privacy
 
-The companion talks to one server: the ForeverLogged site it is linked to (`https://forever-logged.jefdev.nl` unless you point it elsewhere). It sends:
+The companion talks to the ForeverLogged site it is linked to (`https://forever-logged.jefdev.nl` unless you point it elsewhere). It sends:
 
 - the name of your computer, once, when you link it, so you can recognise it on your account page;
 - its access token with every request;
@@ -34,7 +34,9 @@ The companion talks to one server: the ForeverLogged site it is linked to (`http
 
 The full privacy policy of the site, the addon and this app is at <https://forever-logged.jefdev.nl/privacy>.
 
-It reads only the addon's own saved variables file and writes only the addon's own data file. It has no analytics, telemetry or auto-update. This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
+It reads only the addon's own saved variables file and writes only the addon's own data file. **Updates.** To keep itself up to date it asks GitHub (`api.github.com`) a few times a day whether there is a newer release of this repository, and downloads it from GitHub when there is. Nothing about you is sent with that request beyond what any download reveals (your IP address and the program's version). It checks the download against the checksum published with the release before installing it. Turn this off under Settings, "Install updates automatically".
+
+It has no analytics or telemetry. Apart from the update check described above, this program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
 
 ## Build it yourself
 
@@ -42,18 +44,19 @@ You need [Go](https://go.dev), [Node.js](https://nodejs.org) and the Wails 3 com
 
 ```sh
 go install github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0
-wails3 task windows:build            # bin/ForeverLogged.exe (works from any system)
+wails3 task windows:package INSTALL_SCOPE=user  # bin/ForeverLogged-Companion-Setup.exe (needs NSIS: makensis)
 wails3 task darwin:package:universal # bin/ForeverLogged.app (on a Mac)
 ```
 
 The code:
 
 - `core/` does the work: linking, reading the addon's outbox, talking to the site, writing the data file.
-- `main.go` and `service.go` are the app: window, tray icon, what the window can ask for.
+- `main.go` and `service.go` are the app: window, tray icon, what the window can ask for. `updater.go` and `core/update.go` are the self-update, `autostart_*.go` is starting with the computer.
+- `build/windows/nsis/project.nsi` is the Windows installer.
 - `frontend/` is the window, in plain TypeScript.
 - `cmd/console` is the same syncing as lines of text, for testing: `go run ./cmd/console -server http://localhost:3000 -wow <folder> -once`.
 
-Set `FOREVERLOGGED_SERVER` to run the app against another site, and `FOREVERLOGGED_CONFIG` to keep its settings in another file.
+Set `FOREVERLOGGED_SERVER` to run the app against another site, `FOREVERLOGGED_CONFIG` to keep its settings in another file, and `FOREVERLOGGED_NO_UPDATE=1` to skip the update check.
 
 Releases are built by GitHub Actions from this repository (`.github/workflows/release.yml`) when a version tag is pushed.
 

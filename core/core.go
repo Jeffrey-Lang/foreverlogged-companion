@@ -24,7 +24,8 @@ import (
 	"time"
 )
 
-const Version = "1.1.0"
+// Version is a variable so a test build can pretend to be an older one (-ldflags "-X ...core.Version=1.0.0").
+var Version = "1.2.0"
 const DefaultServer = "https://forever-logged.jefdev.nl"
 const Interval = 30 * time.Second
 
@@ -34,6 +35,12 @@ type Config struct {
 	WoW    string            `json:"wow"`
 	Acked  []string          `json:"acked"`
 	Errors map[string]string `json:"errors"`
+	// NoAutoUpdate is set when the player turned automatic updates off.
+	NoAutoUpdate bool `json:"noAutoUpdate"`
+	// AutostartSet is set once the companion has made its first choice about starting with the computer.
+	AutostartSet bool `json:"autostartSet"`
+	// LastVersion is the version that ran last, to tell the player after an update.
+	LastVersion string `json:"lastVersion"`
 }
 
 // Guild is one guild of the linked account, as the dashboard shows it.
@@ -414,6 +421,38 @@ func NewEngine(onChange func()) *Engine {
 	e.state = State{Version: Version, Server: e.cfg.Server, Status: "starting", Guilds: []Guild{}, Log: []LogLine{}}
 	e.settle()
 	return e
+}
+
+// Note adds a line to the activity list.
+func (e *Engine) Note(kind, text string) {
+	e.mu.Lock()
+	e.log(kind, text)
+	e.mu.Unlock()
+	e.onChange()
+}
+
+// Prefs reads the settings that are not about syncing.
+func (e *Engine) Prefs() (autoUpdate bool, autostartSet bool, lastVersion string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return !e.cfg.NoAutoUpdate, e.cfg.AutostartSet, e.cfg.LastVersion
+}
+
+func (e *Engine) SetAutoUpdate(on bool) {
+	e.mu.Lock()
+	e.cfg.NoAutoUpdate = !on
+	_ = saveConfig(e.cfg)
+	e.mu.Unlock()
+	e.onChange()
+}
+
+// MarkStarted records that this version ran and that the autostart choice was made.
+func (e *Engine) MarkStarted() {
+	e.mu.Lock()
+	e.cfg.AutostartSet = true
+	e.cfg.LastVersion = Version
+	_ = saveConfig(e.cfg)
+	e.mu.Unlock()
 }
 
 // SetServer points the companion at another site (for testing).
