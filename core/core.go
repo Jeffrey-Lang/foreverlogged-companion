@@ -1,0 +1,691 @@
+// Package core is the companion without a face: linking to an account, reading what the addon
+// saved, fetching from the site and writing the addon's data file. The window app and the
+// console program both drive it through Engine.
+//
+// A WoW addon cannot reach the internet. The companion writes what the site knows (consumable
+// list, teams, planned raids) into the addon's folder, where the game reads it at login and at
+// /reload, and it reads the signups the addon saved and sends them to the site.
+package core
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+const Version = "1.1.0"
+const DefaultServer = "https://forever-logged.jefdev.nl"
+const Interval = 30 * time.Second
+
+type Config struct {
+	Server string            `json:"server"`
+	Token  string            `json:"token"`
+	WoW    string            `json:"wow"`
+	Acked  []string          `json:"acked"`
+	Errors map[string]string `json:"errors"`
+}
+
+// Guild is one guild of the linked account, as the dashboard shows it.
+type Guild struct {
+	Name       string   `json:"name"`
+	Role       string   `json:"role"`
+	Characters []string `json:"characters"`
+	Teams      int      `json:"teams"`
+	Raids      int      `json:"raids"`
+}
+
+type LogLine struct {
+	At   string `json:"at"`
+	Kind string `json:"kind"` // info, ok, warn, error
+	Text string `json:"text"`
+}
+
+// State is everything a face needs to draw.
+type State struct {
+	Version string `json:"version"`
+	Server  string `json:"server"`
+	// starting, nogame, unlinked, linking, noaddon, ok, error
+	Status   string    `json:"status"`
+	Message  string    `json:"message"`
+	Linked   bool      `json:"linked"`
+	User     string    `json:"user"`
+	LinkCode string    `json:"linkCode"`
+	LinkURL  string    `json:"linkUrl"`
+	WoW      string    `json:"wow"`
+	LastSync string    `json:"lastSync"`
+	Guilds   []Guild   `json:"guilds"`
+	Log      []LogLine `json:"log"`
+}
+
+var errUnlinked = errors.New("not linked")
+var errNoAddon = errors.New("addon not installed")
+var client = &http.Client{Timeout: 30 * time.Second}
+
+func ConfigPath() string {
+	if p := os.Getenv("FOREVERLOGGED_CONFIG"); p != "" {
+		return p
+	}
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		dir = "."
+	}
+	return filepath.Join(dir, "ForeverLogged", "companion.json")
+}
+
+func loadConfig() Config {
+	var c Config
+	if b, err := os.ReadFile(ConfigPath()); err == nil {
+		_ = json.Unmarshal(b, &c)
+	}
+	if c.Errors == nil {
+		c.Errors = map[string]string{}
+	}
+	if c.Server == "" {
+		c.Server = DefaultServer
+	}
+	return c
+}
+
+func saveConfig(c Config) error {
+	p := ConfigPath()
+	_ = os.MkdirAll(filepath.Dir(p), 0o700)
+	b, _ := json.MarshalIndent(c, "", "  ")
+	// The token is a login: readable by this user only.
+	return os.WriteFile(p, b, 0o600)
+}
+
+// ---------------------------------------------------------------------------
+// Finding the game
+
+// FlavourDir turns what the player points at (the World of Warcraft folder or the _forever_
+// folder inside it) into the folder that holds Interface and WTF. Empty when it is neither.
+func FlavourDir(p string) string {
+	p = strings.Trim(strings.TrimSpace(p), "\"'")
+	if p == "" {
+		return ""
+	}
+	for _, c := range []string{filepath.Join(p, "_forever_"), p} {
+		if st, err := os.Stat(filepath.Join(c, "Interface")); err == nil && st.IsDir() {
+			return c
+		}
+	}
+	return ""
+}
+
+func findWoW() string {
+	var roots []string
+	if runtime.GOOS == "windows" {
+		for _, d := range "CDEFGH" {
+			drive := string(d) + ":\\"
+			roots = append(roots,
+				drive+"Program Files (x86)\\World of Warcraft", drive+"Program Files\\World of Warcraft",
+				drive+"World of Warcraft", drive+"Games\\World of Warcraft")
+		}
+	} else {
+		home, _ := os.UserHomeDir()
+		roots = append(roots, "/Applications/World of Warcraft", filepath.Join(home, "Applications", "World of Warcraft"))
+	}
+	for _, r := range roots {
+		if st, err := os.Stat(filepath.Join(r, "_forever_", "Interface")); err == nil && st.IsDir() {
+			return filepath.Join(r, "_forever_")
+		}
+	}
+	return ""
+}
+
+// ---------------------------------------------------------------------------
+// Talking to the site
+
+func call(method, url, token string, body any, out any) (int, error) {
+	var r io.Reader
+	if body != nil {
+		b, _ := json.Marshal(body)
+		r = bytes.NewReader(b)
+	}
+	req, err := http.NewRequest(method, url, r)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("User-Agent", "ForeverLogged-Companion/"+Version)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	res, err := client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer res.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(res.Body, 8<<20))
+	if err != nil {
+		return res.StatusCode, err
+	}
+	if out != nil && len(data) > 0 {
+		_ = json.Unmarshal(data, out)
+	}
+	return res.StatusCode, nil
+}
+
+// ---------------------------------------------------------------------------
+// The addon's files
+
+type entry struct {
+	ID        string `json:"id"`
+	Character string `json:"character"`
+	Event     string `json:"event"`
+	Status    string `json:"status"`
+	Note      string `json:"note"`
+}
+
+var outboxPattern = regexp.MustCompile(`ForeverLoggedOutbox = "((?:[^"\\]|\\.)*)"`)
+var unescape = strings.NewReplacer(`\"`, `"`, `\\`, `\`)
+
+// readOutbox collects the signups the addon saved, from every account's saved variables.
+func readOutbox(wow string) []entry {
+	files, _ := filepath.Glob(filepath.Join(wow, "WTF", "Account", "*", "SavedVariables", "ForeverLogged.lua"))
+	var out []entry
+	for _, file := range files {
+		b, err := os.ReadFile(file)
+		if err != nil {
+			continue
+		}
+		m := outboxPattern.FindSubmatch(b)
+		if m == nil {
+			continue
+		}
+		for _, raw := range strings.Split(unescape.Replace(string(m[1])), "~") {
+			f := strings.Split(raw, "^")
+			if len(f) < 4 || f[0] == "" {
+				continue
+			}
+			e := entry{ID: f[0], Character: f[1], Event: f[2], Status: f[3]}
+			if len(f) > 5 {
+				e.Note = f[5]
+			}
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func luaLong(s string) string {
+	return "[==[\n" + strings.ReplaceAll(s, "]==]", " ") + "]==]"
+}
+
+// dataFile is the Lua file the addon loads.
+func dataFile(text string, c Config) string {
+	var errs []string
+	for id, msg := range c.Errors {
+		errs = append(errs, id+"^"+strings.ReplaceAll(msg, "\n", " "))
+	}
+	sort.Strings(errs)
+	return "-- Written by the ForeverLogged companion. Do not edit: it is overwritten.\n" +
+		"ForeverLoggedSync = " + luaLong(text) + "\n" +
+		"ForeverLoggedAcks = \"" + strings.Join(c.Acked, ",") + "\"\n" +
+		"ForeverLoggedSyncErrors = " + luaLong(strings.Join(errs, "\n")) + "\n"
+}
+
+// withoutStamp drops the line with the time of the site's answer, so two files can be compared.
+func withoutStamp(file string) string {
+	at := strings.Index(file, "FS1^")
+	if at < 0 {
+		return file
+	}
+	end := strings.Index(file[at:], "\n")
+	if end < 0 {
+		return file[:at]
+	}
+	return file[:at] + file[at+end:]
+}
+
+func writeFile(path, content string) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(content), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// summary reads the account's name and guilds out of the site's text (src/lib/addon/sync.ts).
+func summary(text string) (string, []Guild) {
+	user := ""
+	guilds := []Guild{}
+	at := map[string]int{}
+	for _, line := range strings.Split(text, "\n") {
+		if strings.HasPrefix(line, "R^") {
+			continue
+		}
+		f := strings.Split(line, "^")
+		switch {
+		case f[0] == "FS1" && len(f) > 2:
+			user = f[2]
+		case f[0] == "g" && len(f) > 3:
+			at[f[1]] = len(guilds)
+			guilds = append(guilds, Guild{Name: f[2], Role: f[3], Characters: []string{}})
+		case len(f) > 2:
+			i, ok := at[f[1]]
+			if !ok {
+				continue
+			}
+			switch f[0] {
+			case "c":
+				guilds[i].Characters = append(guilds[i].Characters, f[2])
+			case "t":
+				guilds[i].Teams++
+			case "e":
+				guilds[i].Raids++
+			}
+		}
+	}
+	return user, guilds
+}
+
+type result struct {
+	sent    int
+	refused []string
+	changed bool
+	user    string
+	guilds  []Guild
+}
+
+// cycle is one round: send what the addon saved, fetch what the site has, write it for the addon.
+func cycle(c *Config) (result, error) {
+	var r result
+	addon := filepath.Join(c.WoW, "Interface", "AddOns", "ForeverLogged")
+	if _, err := os.Stat(filepath.Join(addon, "ForeverLogged.toc")); err != nil {
+		return r, errNoAddon
+	}
+
+	acked := map[string]bool{}
+	for _, id := range c.Acked {
+		acked[id] = true
+	}
+	var send []entry
+	inOutbox := map[string]bool{}
+	for _, e := range readOutbox(c.WoW) {
+		inOutbox[e.ID] = true
+		if !acked[e.ID] {
+			send = append(send, e)
+		}
+	}
+	if len(send) > 0 {
+		var res struct {
+			Results []struct {
+				ID    string
+				OK    bool
+				Error string
+			}
+		}
+		status, err := call("POST", c.Server+"/api/companion/outbox", c.Token, map[string]any{"entries": send}, &res)
+		if err != nil {
+			return r, fmt.Errorf("The site could not be reached. Check your internet connection.")
+		}
+		if status == 401 {
+			return r, errUnlinked
+		}
+		if status != 200 {
+			return r, fmt.Errorf("Sending signups failed (the site answered %d).", status)
+		}
+		for _, x := range res.Results {
+			c.Acked = append(c.Acked, x.ID)
+			inOutbox[x.ID] = true
+			if x.OK {
+				r.sent++
+			} else {
+				c.Errors[x.ID] = x.Error
+				r.refused = append(r.refused, x.Error)
+			}
+		}
+	}
+	// Forget acks and errors once the addon has dropped the entry from its outbox.
+	var keep []string
+	for _, id := range c.Acked {
+		if inOutbox[id] {
+			keep = append(keep, id)
+		} else {
+			delete(c.Errors, id)
+		}
+	}
+	c.Acked = keep
+	_ = saveConfig(*c)
+
+	var sync struct{ Text string }
+	status, err := call("GET", c.Server+"/api/companion/sync", c.Token, nil, &sync)
+	if err != nil {
+		return r, fmt.Errorf("The site could not be reached. Check your internet connection.")
+	}
+	if status == 401 {
+		return r, errUnlinked
+	}
+	if status != 200 || !strings.HasPrefix(sync.Text, "FS1^") {
+		return r, fmt.Errorf("Reading from the site failed (the site answered %d).", status)
+	}
+	r.user, r.guilds = summary(sync.Text)
+	path := filepath.Join(addon, "CompanionData.lua")
+	fresh := dataFile(sync.Text, *c)
+	old, _ := os.ReadFile(path)
+	// Only the time differs: leave the file, or it would be rewritten every round.
+	r.changed = withoutStamp(string(old)) != withoutStamp(fresh)
+	if r.changed {
+		if err := writeFile(path, fresh); err != nil {
+			return r, fmt.Errorf("Could not write to the addon folder: %v", err)
+		}
+	}
+	return r, nil
+}
+
+// ---------------------------------------------------------------------------
+// Engine
+
+// Engine runs the rounds in the background and keeps the State a face draws.
+type Engine struct {
+	mu       sync.Mutex
+	cfg      Config
+	state    State
+	onChange func()
+	// OpenURL opens the link page; a face may set its own way of opening a browser.
+	OpenURL func(url string)
+	wake    chan struct{}
+	linking chan struct{} // closed to stop the link that is waiting
+}
+
+func NewEngine(onChange func()) *Engine {
+	e := &Engine{cfg: loadConfig(), onChange: onChange, wake: make(chan struct{}, 1)}
+	if e.onChange == nil {
+		e.onChange = func() {}
+	}
+	if FlavourDir(e.cfg.WoW) == "" {
+		e.cfg.WoW = findWoW()
+		_ = saveConfig(e.cfg)
+	}
+	e.state = State{Version: Version, Server: e.cfg.Server, Status: "starting", Guilds: []Guild{}, Log: []LogLine{}}
+	e.settle()
+	return e
+}
+
+// SetServer points the companion at another site (for testing).
+func (e *Engine) SetServer(server string) {
+	e.mu.Lock()
+	e.cfg.Server = strings.TrimRight(server, "/")
+	e.state.Server = e.cfg.Server
+	_ = saveConfig(e.cfg)
+	e.mu.Unlock()
+}
+
+// settle sets the status that follows from the settings alone. Call with the lock held or at start.
+func (e *Engine) settle() {
+	e.state.WoW = e.cfg.WoW
+	e.state.Linked = e.cfg.Token != ""
+	switch {
+	case e.cfg.WoW == "":
+		e.state.Status, e.state.Message = "nogame", "Choose your World of Warcraft folder."
+	case e.cfg.Token == "" && e.state.Status != "linking":
+		e.state.Status, e.state.Message = "unlinked", "Link this computer to your ForeverLogged account."
+	}
+}
+
+func (e *Engine) log(kind, text string) {
+	e.state.Log = append([]LogLine{{At: time.Now().Format(time.RFC3339), Kind: kind, Text: text}}, e.state.Log...)
+	if len(e.state.Log) > 40 {
+		e.state.Log = e.state.Log[:40]
+	}
+}
+
+func (e *Engine) State() State {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	s := e.state
+	s.Guilds = append([]Guild{}, e.state.Guilds...)
+	s.Log = append([]LogLine{}, e.state.Log...)
+	return s
+}
+
+func (e *Engine) poke() {
+	select {
+	case e.wake <- struct{}{}:
+	default:
+	}
+}
+
+// SyncNow runs a round right away.
+func (e *Engine) SyncNow() { e.poke() }
+
+// SetWoW takes the folder the player chose. It reports false when the game is not in it.
+func (e *Engine) SetWoW(path string) bool {
+	dir := FlavourDir(path)
+	if dir == "" {
+		return false
+	}
+	e.mu.Lock()
+	e.cfg.WoW = dir
+	_ = saveConfig(e.cfg)
+	e.settle()
+	e.log("info", "Game folder set to "+dir)
+	e.mu.Unlock()
+	e.onChange()
+	e.poke()
+	return true
+}
+
+// Link asks the site for a code, opens the page to approve it and waits for the token.
+func (e *Engine) Link() {
+	e.mu.Lock()
+	if e.linking != nil || e.cfg.Token != "" {
+		e.mu.Unlock()
+		return
+	}
+	stop := make(chan struct{})
+	e.linking = stop
+	server := e.cfg.Server
+	e.state.Status, e.state.Message = "linking", "Asking the site for a code..."
+	e.state.LinkCode, e.state.LinkURL = "", ""
+	e.mu.Unlock()
+	e.onChange()
+
+	go func() {
+		fail := func(msg string) {
+			e.mu.Lock()
+			if e.linking == stop {
+				e.linking = nil
+				e.state.Status = "unlinked"
+				e.state.Message = msg
+				e.state.LinkCode, e.state.LinkURL = "", ""
+				e.log("error", msg)
+			}
+			e.mu.Unlock()
+			e.onChange()
+		}
+		host, _ := os.Hostname()
+		var start struct{ Code, Secret, URL, Error string }
+		status, err := call("POST", server+"/api/companion/link", "", map[string]string{"device": host}, &start)
+		if err != nil {
+			fail("The site could not be reached. Check your internet connection and try again.")
+			return
+		}
+		if status != 200 || start.Code == "" {
+			if start.Error != "" {
+				fail(start.Error)
+			} else {
+				fail(fmt.Sprintf("Linking could not start (the site answered %d).", status))
+			}
+			return
+		}
+		e.mu.Lock()
+		if e.linking != stop {
+			e.mu.Unlock()
+			return
+		}
+		e.state.LinkCode, e.state.LinkURL = start.Code, start.URL
+		e.state.Message = "Approve this code on the site."
+		open := e.OpenURL
+		e.mu.Unlock()
+		e.onChange()
+		if open != nil {
+			open(start.URL)
+		}
+
+		deadline := time.After(15 * time.Minute)
+		tick := time.NewTicker(3 * time.Second)
+		defer tick.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-deadline:
+				fail("The code expired before it was approved. Try again.")
+				return
+			case <-tick.C:
+			}
+			var got struct{ Token string }
+			status, err := call("POST", server+"/api/companion/token", "", map[string]string{"code": start.Code, "secret": start.Secret}, &got)
+			if err != nil {
+				continue
+			}
+			if status == 410 {
+				fail("The code expired before it was approved. Try again.")
+				return
+			}
+			if status == 200 && got.Token != "" {
+				e.mu.Lock()
+				if e.linking == stop {
+					e.linking = nil
+					e.cfg.Token = got.Token
+					_ = saveConfig(e.cfg)
+					e.state.LinkCode, e.state.LinkURL = "", ""
+					e.state.Status, e.state.Message = "starting", "Linked. Syncing..."
+					e.state.Linked = true
+					e.log("ok", "Linked to your account.")
+				}
+				e.mu.Unlock()
+				e.onChange()
+				e.poke()
+				return
+			}
+		}
+	}()
+}
+
+// CancelLink stops waiting for the code to be approved.
+func (e *Engine) CancelLink() {
+	e.mu.Lock()
+	if e.linking != nil {
+		close(e.linking)
+		e.linking = nil
+	}
+	e.state.Status = ""
+	e.state.LinkCode, e.state.LinkURL = "", ""
+	e.settle()
+	e.mu.Unlock()
+	e.onChange()
+}
+
+// Unlink forgets the account on this computer and tells the site to drop the token.
+func (e *Engine) Unlink() {
+	e.mu.Lock()
+	token, server := e.cfg.Token, e.cfg.Server
+	e.cfg.Token = ""
+	_ = saveConfig(e.cfg)
+	e.state.User, e.state.Guilds, e.state.LastSync = "", []Guild{}, ""
+	e.state.Status = ""
+	e.settle()
+	e.log("info", "This computer is unlinked.")
+	e.mu.Unlock()
+	e.onChange()
+	if token != "" {
+		go func() { _, _ = call("POST", server+"/api/companion/unlink", token, map[string]string{}, nil) }()
+	}
+}
+
+// Once runs a single round and returns its trouble, for the console program.
+func (e *Engine) Once() error {
+	e.round()
+	s := e.State()
+	if s.Status != "ok" {
+		return errors.New(s.Message)
+	}
+	return nil
+}
+
+func (e *Engine) round() {
+	e.mu.Lock()
+	if e.cfg.WoW == "" || e.cfg.Token == "" {
+		e.settle()
+		e.mu.Unlock()
+		e.onChange()
+		return
+	}
+	cfg := e.cfg
+	cfg.Acked = append([]string{}, e.cfg.Acked...)
+	cfg.Errors = map[string]string{}
+	for k, v := range e.cfg.Errors {
+		cfg.Errors[k] = v
+	}
+	e.mu.Unlock()
+
+	r, err := cycle(&cfg)
+
+	e.mu.Lock()
+	// The player may have unlinked or changed folder while the round ran.
+	if e.cfg.Token == cfg.Token && e.cfg.WoW == cfg.WoW {
+		e.cfg.Acked, e.cfg.Errors = cfg.Acked, cfg.Errors
+		before := e.state.Status + "|" + e.state.Message
+		switch {
+		case errors.Is(err, errUnlinked):
+			e.cfg.Token = ""
+			_ = saveConfig(e.cfg)
+			e.state.User, e.state.Guilds = "", []Guild{}
+			e.state.Status = ""
+			e.settle()
+			e.state.Message = "This computer was unlinked on the site. Link it again."
+			e.log("warn", e.state.Message)
+		case errors.Is(err, errNoAddon):
+			e.state.Status = "noaddon"
+			e.state.Message = "The ForeverLogged addon is not in your AddOns folder yet."
+		case err != nil:
+			e.state.Status, e.state.Message = "error", err.Error()
+		default:
+			e.state.Status, e.state.Message = "ok", ""
+			e.state.LastSync = time.Now().Format(time.RFC3339)
+			e.state.User, e.state.Guilds = r.user, r.guilds
+			if r.sent > 0 {
+				e.log("ok", fmt.Sprintf("Sent %d signup%s to the site.", r.sent, map[bool]string{true: "", false: "s"}[r.sent == 1]))
+			}
+			for _, msg := range r.refused {
+				e.log("warn", "A signup was not saved: "+msg)
+			}
+			if r.changed {
+				e.log("info", "Updated the addon. Type /reload in game to see it.")
+			}
+		}
+		// The same trouble every round is logged once.
+		if after := e.state.Status + "|" + e.state.Message; after != before && (e.state.Status == "error" || e.state.Status == "noaddon") {
+			e.log("error", e.state.Message)
+		}
+	}
+	e.mu.Unlock()
+	e.onChange()
+}
+
+// Run keeps syncing until the program ends.
+func (e *Engine) Run() {
+	for {
+		e.round()
+		select {
+		case <-e.wake:
+		case <-time.After(Interval):
+		}
+	}
+}

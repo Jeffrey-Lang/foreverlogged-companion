@@ -1,0 +1,96 @@
+name: Release
+
+# Builds the companion for Windows and macOS when a version tag is pushed, and publishes a release.
+# Windows signing through SignPath runs only once the repository variables below are set.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+env:
+  WAILS_VERSION: v3.1.0
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Wails
+        run: go install github.com/wailsapp/wails/v3/cmd/wails3@${{ env.WAILS_VERSION }}
+      - name: Build
+        run: wails3 task windows:build ARCH=amd64
+      - name: Name the program
+        shell: bash
+        run: mkdir -p out && cp bin/ForeverLogged.exe out/ForeverLogged-Companion.exe
+      - name: Upload unsigned program
+        id: unsigned
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-unsigned
+          path: out/ForeverLogged-Companion.exe
+      - name: Sign with SignPath
+        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed
+      - name: Use the signed program
+        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        shell: bash
+        run: cp signed/ForeverLogged-Companion.exe out/ForeverLogged-Companion.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: out/ForeverLogged-Companion.exe
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Wails
+        run: go install github.com/wailsapp/wails/v3/cmd/wails3@${{ env.WAILS_VERSION }}
+      - name: Build
+        run: wails3 task darwin:package:universal
+      - name: Zip the app
+        run: mkdir -p out && ditto -c -k --keepParent bin/ForeverLogged.app out/ForeverLogged-Companion-mac.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: out/ForeverLogged-Companion-mac.zip
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "${{ github.ref_name }}" --repo "${{ github.repository }}"
+          --title "ForeverLogged Companion ${{ github.ref_name }}" --generate-notes
+          dist/windows/ForeverLogged-Companion.exe dist/macos/ForeverLogged-Companion-mac.zip

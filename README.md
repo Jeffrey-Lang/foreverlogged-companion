@@ -1,0 +1,71 @@
+# ForeverLogged Companion
+
+A small desktop app for Windows and macOS that keeps the **ForeverLogged** World of Warcraft addon in step with the [ForeverLogged site](https://forever-logged.jefdev.nl).
+
+A WoW addon cannot reach the internet. The companion runs next to the game and does that part:
+
+- **Site to game.** It fetches your guild's consumable list, teams and planned raids and writes them into the addon's folder (`Interface/AddOns/ForeverLogged/CompanionData.lua`). The game reads that file at login and at `/reload`.
+- **Game to site.** It reads the raid signups the addon saved (`ForeverLoggedOutbox` in the saved variables, which the game writes at `/reload` and logout) and sends them to the site.
+
+It has a dashboard that shows whether it is in sync, a settings tab, and an icon in the system tray: closing the window keeps it syncing in the background.
+
+## Download
+
+Get the latest version from the [releases page](https://github.com/Jeffrey-Lang/foreverlogged-companion/releases/latest), or from the [addon page of the site](https://forever-logged.jefdev.nl/addon), which also has the step-by-step guide.
+
+- **Windows 10 or newer:** `ForeverLogged-Companion.exe`. The window is drawn with Microsoft Edge WebView2, which Windows 11 has built in.
+- **macOS 12 or newer** (Intel and Apple silicon): `ForeverLogged-Companion-mac.zip`.
+
+## How it works
+
+1. **Linking.** The companion asks the site for a code and opens the site in your browser. You sign in there and approve the code. The companion then receives a token and stores it in your user settings folder (`companion.json`, readable by your user only). You can unlink it in the app or on your account page on the site.
+2. **Syncing.** Every 30 seconds it sends any new signups and fetches your data. It rewrites the addon's data file only when something changed.
+3. **Reading.** The addon picks the guild of the character you are logged in with and shows your teams and the calendar.
+
+The companion can read what your account can see of your guilds, and sign your own characters up for raids. Nothing else.
+
+## Privacy
+
+The companion talks to one server: the ForeverLogged site it is linked to (`https://forever-logged.jefdev.nl` unless you point it elsewhere). It sends:
+
+- the name of your computer, once, when you link it, so you can recognise it on your account page;
+- its access token with every request;
+- the raid signups you made in game (character name, raid, status).
+
+It reads only the addon's own saved variables file and writes only the addon's own data file. It has no analytics, telemetry or auto-update. This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
+
+## Build it yourself
+
+You need [Go](https://go.dev), [Node.js](https://nodejs.org) and the Wails 3 command line:
+
+```sh
+go install github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0
+wails3 task windows:build            # bin/ForeverLogged.exe (works from any system)
+wails3 task darwin:package:universal # bin/ForeverLogged.app (on a Mac)
+```
+
+The code:
+
+- `core/` does the work: linking, reading the addon's outbox, talking to the site, writing the data file.
+- `main.go` and `service.go` are the app: window, tray icon, what the window can ask for.
+- `frontend/` is the window, in plain TypeScript.
+- `cmd/console` is the same syncing as lines of text, for testing: `go run ./cmd/console -server http://localhost:3000 -wow <folder> -once`.
+
+Set `FOREVERLOGGED_SERVER` to run the app against another site, and `FOREVERLOGGED_CONFIG` to keep its settings in another file.
+
+Releases are built by GitHub Actions from this repository (`.github/workflows/release.yml`) when a version tag is pushed.
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+**Status:** the application to SignPath Foundation is pending. Until it is approved, the Windows releases are not signed and Windows shows a warning the first time you run them. The macOS build is not signed with an Apple Developer ID.
+
+- **Committers and reviewers:** [Jeffrey-Lang](https://github.com/Jeffrey-Lang)
+- **Approvers:** [Jeffrey-Lang](https://github.com/Jeffrey-Lang)
+
+Only binaries built by GitHub Actions from the source in this repository are submitted for signing. See [Privacy](#privacy) for what the program sends over the network.
+
+## License
+
+[MIT](LICENSE). The window and tray are built with [Wails](https://wails.io) (MIT).

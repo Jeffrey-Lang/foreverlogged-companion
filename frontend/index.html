@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8"/>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+    <link rel="stylesheet" href="/style.css"/>
+    <title>ForeverLogged</title>
+</head>
+<body>
+<header class="top">
+    <nav class="tabs" role="tablist">
+        <button class="tab is-on" role="tab" aria-selected="true" data-tab="dashboard">Dashboard</button>
+        <button class="tab" role="tab" aria-selected="false" data-tab="settings">Settings</button>
+    </nav>
+    <div class="account" id="account"></div>
+</header>
+
+<main id="dashboard" class="page" role="tabpanel">
+    <section class="banner" id="banner">
+        <div class="badge" id="badge" aria-hidden="true"></div>
+        <div class="banner-text">
+            <h1 id="banner-title"></h1>
+            <p id="banner-sub"></p>
+        </div>
+        <div class="banner-actions" id="banner-actions"></div>
+    </section>
+
+    <section class="code" id="code" hidden>
+        <p class="code-label">Your code</p>
+        <p class="code-value" id="code-value"></p>
+        <p class="code-help">The site opened in your browser. Sign in if asked, check that it shows this code, and press "Link this companion".</p>
+    </section>
+
+    <section class="panel" id="guilds" hidden>
+        <div class="row head"><span>Guild</span><span>Your characters</span><span>Role</span></div>
+        <div id="guild-rows"></div>
+    </section>
+
+    <section class="panel log" id="log-panel">
+        <div class="row head"><span>Activity</span></div>
+        <ul id="log"></ul>
+    </section>
+</main>
+
+<main id="settings" class="page" role="tabpanel" hidden>
+    <section class="panel setting">
+        <div>
+            <h2>Game folder</h2>
+            <p id="wow-path" class="mono"></p>
+        </div>
+        <button class="btn" id="choose">Change…</button>
+    </section>
+    <section class="panel setting">
+        <div>
+            <h2>Start with my computer</h2>
+            <p>Starts in the background, as an icon in the system tray.</p>
+        </div>
+        <label class="switch"><input type="checkbox" id="autostart"/><span></span></label>
+    </section>
+    <section class="panel setting">
+        <div>
+            <h2>Account</h2>
+            <p id="account-line"></p>
+        </div>
+        <button class="btn" id="unlink">Unlink this computer</button>
+    </section>
+    <section class="panel setting">
+        <div>
+            <h2>Keep it running</h2>
+            <p>Closing the window keeps the companion syncing. Open it again from the tray icon.</p>
+        </div>
+        <button class="btn danger" id="quit">Quit</button>
+    </section>
+    <p class="note" id="settings-note" role="status"></p>
+    <p class="about"><span id="version"></span> · <a href="#" id="help">Help and addon download</a></p>
+</main>
+
+<script type="module" src="/src/main.ts"></script>
+</body>
+</html>

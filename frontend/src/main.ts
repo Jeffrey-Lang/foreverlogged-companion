@@ -1,0 +1,128 @@
+import {Events} from "@wailsio/runtime";
+import {Companion} from "../bindings/foreverlogged/companion";
+
+interface Guild { name: string; role: string; characters: string[]; teams: number; raids: number }
+interface LogLine { at: string; kind: string; text: string }
+interface State {
+    version: string; server: string; status: string; message: string; linked: boolean; user: string;
+    linkCode: string; linkUrl: string; wow: string; lastSync: string; guilds: Guild[]; log: LogLine[];
+}
+
+const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+const clock = (iso: string) => new Date(iso).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"});
+
+function el(tag: string, cls: string, text: string) {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    e.textContent = text;
+    return e;
+}
+
+function action(label: string, run: () => unknown, primary = false) {
+    const b = el("button", primary ? "btn primary" : "btn", label) as HTMLButtonElement;
+    b.addEventListener("click", () => void run());
+    return b;
+}
+
+async function chooseFolder() {
+    const answer = await Companion.ChooseFolder();
+    $("settings-note").textContent = answer === "invalid"
+        ? "That folder has no _forever_ folder with Interface in it. Choose your World of Warcraft folder."
+        : "";
+    if (answer === "invalid") selectTab("settings");
+}
+
+// What the banner says for each status: badge look, badge sign, title, subtitle, buttons.
+function banner(s: State): [string, string, string, string, HTMLButtonElement[]] {
+    switch (s.status) {
+        case "ok":
+            return ["ok", "\u2713", "In sync", "Last synced " + (s.lastSync ? clock(s.lastSync) : "just now") + " · checks every 30 seconds",
+                [action("Sync now", () => Companion.SyncNow())]];
+        case "unlinked":
+            return ["warn", "!", "Not linked yet", s.message, [action("Link account", () => Companion.Link(), true)]];
+        case "linking":
+            return ["busy", "", s.linkCode ? "Approve the code on the site" : "Starting…", s.linkCode ? "Waiting for you to approve it." : s.message,
+                s.linkCode ? [action("Open the site", () => Companion.OpenLink(), true), action("Cancel", () => Companion.CancelLink())] : []];
+        case "nogame":
+            return ["warn", "!", "Game folder not found", s.message, [action("Choose folder", chooseFolder, true)]];
+        case "noaddon":
+            return ["warn", "!", "Addon not installed", s.message, [action("Get the addon", () => Companion.OpenSite("/addon"), true)]];
+        case "error":
+            return ["bad", "!", "Not syncing", s.message, [action("Try again", () => Companion.SyncNow())]];
+        default:
+            return ["busy", "", "Starting…", s.message || "Checking with the site.", []];
+    }
+}
+
+function render(s: State, autostart: boolean) {
+    const [look, sign, title, sub, buttons] = banner(s);
+    $("badge").className = "badge " + look;
+    $("badge").textContent = sign;
+    $("banner-title").textContent = title;
+    $("banner-sub").textContent = sub;
+    $("banner-actions").replaceChildren(...buttons);
+
+    $("code").hidden = !(s.status === "linking" && s.linkCode);
+    $("code-value").textContent = s.linkCode;
+
+    const account = $("account");
+    const dot = el("span", "dot " + (s.status === "ok" ? "ok" : s.status === "error" ? "bad" : "warn"), "");
+    account.replaceChildren(dot, el("span", "", s.linked ? (s.user || "Linked") : "Not linked"));
+
+    $("guilds").hidden = s.guilds.length === 0;
+    $("guild-rows").replaceChildren(...s.guilds.map((g) => {
+        const row = el("div", "row", "");
+        const chars = g.characters.length > 0 ? g.characters.join(", ") : "None claimed yet";
+        row.append(el("span", "", g.name), el("span", g.characters.length > 0 ? "" : "muted", chars), el("span", "cap muted", g.role));
+        return row;
+    }));
+
+    const log = $("log");
+    if (s.log.length === 0) {
+        log.replaceChildren(el("li", "empty", "Nothing has happened yet."));
+    } else {
+        log.replaceChildren(...s.log.map((line) => {
+            const li = el("li", "", "");
+            const time = el("time", "", clock(line.at));
+            li.append(time, el("span", line.kind === "info" ? "" : line.kind, line.text));
+            return li;
+        }));
+    }
+
+    $("wow-path").textContent = s.wow || "Not found yet";
+    ($("autostart") as HTMLInputElement).checked = autostart;
+    $("account-line").textContent = s.linked ? "Linked" + (s.user ? " as " + s.user : "") + "." : "This computer is not linked.";
+    ($("unlink") as HTMLButtonElement).disabled = !s.linked;
+    $("version").textContent = "ForeverLogged companion " + s.version;
+}
+
+async function refresh() {
+    const view = await Companion.View();
+    render(view.state as State, view.autostart);
+}
+
+function selectTab(name: string) {
+    for (const tab of document.querySelectorAll<HTMLButtonElement>(".tab")) {
+        const on = tab.dataset.tab === name;
+        tab.classList.toggle("is-on", on);
+        tab.setAttribute("aria-selected", String(on));
+        $(tab.dataset.tab!).hidden = !on;
+    }
+}
+
+for (const tab of document.querySelectorAll<HTMLButtonElement>(".tab")) {
+    tab.addEventListener("click", () => selectTab(tab.dataset.tab!));
+}
+$("choose").addEventListener("click", () => void chooseFolder());
+$("unlink").addEventListener("click", () => void Companion.Unlink());
+$("quit").addEventListener("click", () => void Companion.Quit());
+$("help").addEventListener("click", (e) => { e.preventDefault(); void Companion.OpenSite("/addon#companion"); });
+$("autostart").addEventListener("change", async (e) => {
+    $("settings-note").textContent = await Companion.SetAutostart((e.target as HTMLInputElement).checked);
+    void refresh();
+});
+
+Events.On("state", () => void refresh());
+// "Last synced" and a missed event both stay honest with a slow tick.
+setInterval(() => void refresh(), 15000);
+void refresh();
