@@ -43,7 +43,8 @@ type Config struct {
 	AutostartSet bool `json:"autostartSet"`
 	// LastVersion is the version that ran last, to tell the player after an update.
 	LastVersion string `json:"lastVersion"`
-	ReportHash  string `json:"reportHash,omitempty"`
+	// ReportHash is the hash of the character report the site took last, so it is sent only when it changed.
+	ReportHash string `json:"reportHash,omitempty"`
 }
 
 // Guild is one guild of the linked account, as the dashboard shows it.
@@ -233,6 +234,7 @@ func readOutbox(wow string) []entry {
 
 var reportPattern = regexp.MustCompile(`ForeverLoggedReport = "((?:[^"\\]|\\.)*)"`)
 
+// readReport joins the character reports of every account's saved variables (the addon's Report.lua).
 func readReport(wow string) string {
 	files, _ := filepath.Glob(filepath.Join(wow, "WTF", "Account", "*", "SavedVariables", "ForeverLogged.lua"))
 	sort.Strings(files)
@@ -253,6 +255,7 @@ func readReport(wow string) string {
 	return strings.Join(parts, "~")
 }
 
+// sendReport posts the character report when it changed since the site last took it, and returns how many characters the site stored.
 func sendReport(c *Config) (int, error) {
 	report := readReport(c.WoW)
 	if report == "" {
@@ -273,6 +276,7 @@ func sendReport(c *Config) (int, error) {
 		return 0, errUnlinked
 	}
 	if status != 200 {
+		// A site without this route yet, or a hiccup: try again next round. Signups keep working.
 		return 0, nil
 	}
 	c.ReportHash = sum
