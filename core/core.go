@@ -255,32 +255,44 @@ func readReport(wow string) string {
 	return strings.Join(parts, "~")
 }
 
-// sendReport posts the character report when it changed since the site last took it, and returns how many characters the site stored.
-func sendReport(c *Config) (int, error) {
+// sendReport posts the character report when it changed since the site last took it. It returns how many
+// characters the site stored and notes for the player. Only an unlinked token is an error: a report
+// problem must never abort the round.
+func sendReport(c *Config) (int, []string, error) {
 	report := readReport(c.WoW)
 	if report == "" {
-		return 0, nil
+		return 0, nil, nil
 	}
 	sum := fmt.Sprintf("%x", sha256.Sum256([]byte(report)))
 	if sum == c.ReportHash {
-		return 0, nil
+		return 0, nil, nil
 	}
 	var res struct {
-		Saved []string
+		Saved   []string
+		Refused []struct{ Name, Error string }
 	}
 	status, err := call("POST", c.Server+"/api/companion/report", c.Token, map[string]string{"text": report}, &res)
 	if err != nil {
-		return 0, fmt.Errorf("The site could not be reached. Check your internet connection.")
+		// The sync after this reports the connection problem. Try again next round.
+		return 0, nil, nil
 	}
 	if status == 401 {
-		return 0, errUnlinked
+		return 0, nil, errUnlinked
 	}
-	if status != 200 {
+	if status == 404 || status >= 500 {
 		// A site without this route yet, or a hiccup: try again next round. Signups keep working.
-		return 0, nil
+		return 0, nil, nil
 	}
 	c.ReportHash = sum
-	return len(res.Saved), nil
+	if status != 200 {
+		// The site will not take this text: do not send it again until it changes.
+		return 0, []string{fmt.Sprintf("The site did not take your characters (it answered %d).", status)}, nil
+	}
+	var notes []string
+	for _, x := range res.Refused {
+		notes = append(notes, "A character was not saved: "+x.Name+": "+x.Error)
+	}
+	return len(res.Saved), notes, nil
 }
 
 func luaLong(s string) string {
@@ -356,12 +368,13 @@ func summary(text string) (string, []Guild) {
 }
 
 type result struct {
-	sent     int
-	refused  []string
-	changed  bool
-	user     string
-	guilds   []Guild
-	reported int
+	sent        int
+	refused     []string
+	changed     bool
+	user        string
+	guilds      []Guild
+	reported    int
+	reportNotes []string
 }
 
 // cycle is one round: send what the addon saved, fetch what the site has, write it for the addon.
@@ -425,11 +438,11 @@ func cycle(c *Config) (result, error) {
 	c.Acked = keep
 	_ = saveConfig(*c)
 
-	reported, err := sendReport(c)
+	reported, notes, err := sendReport(c)
 	if err != nil {
 		return r, err
 	}
-	r.reported = reported
+	r.reported, r.reportNotes = reported, notes
 	_ = saveConfig(*c)
 
 	var sync struct{ Text string }
@@ -521,7 +534,10 @@ func (e *Engine) MarkStarted() {
 // SetServer points the companion at another site (for testing).
 func (e *Engine) SetServer(server string) {
 	e.mu.Lock()
-	e.cfg.Server = strings.TrimRight(server, "/")
+	if v := strings.TrimRight(server, "/"); v != e.cfg.Server {
+		e.cfg.Server = v
+		e.cfg.ReportHash = ""
+	}
 	e.state.Server = e.cfg.Server
 	_ = saveConfig(e.cfg)
 	e.mu.Unlock()
@@ -572,6 +588,9 @@ func (e *Engine) SetWoW(path string) bool {
 		return false
 	}
 	e.mu.Lock()
+	if dir != e.cfg.WoW {
+		e.cfg.ReportHash = ""
+	}
 	e.cfg.WoW = dir
 	_ = saveConfig(e.cfg)
 	e.settle()
@@ -665,6 +684,7 @@ func (e *Engine) Link() {
 				if e.linking == stop {
 					e.linking = nil
 					e.cfg.Token = got.Token
+					e.cfg.ReportHash = ""
 					_ = saveConfig(e.cfg)
 					e.state.LinkCode, e.state.LinkURL = "", ""
 					e.state.Status, e.state.Message = "starting", "Linked. Syncing..."
@@ -699,6 +719,7 @@ func (e *Engine) Unlink() {
 	e.mu.Lock()
 	token, server := e.cfg.Token, e.cfg.Server
 	e.cfg.Token = ""
+	e.cfg.ReportHash = ""
 	_ = saveConfig(e.cfg)
 	e.state.User, e.state.Guilds, e.state.LastSync = "", []Guild{}, ""
 	e.state.Status = ""
@@ -744,10 +765,17 @@ func (e *Engine) round() {
 	if e.cfg.Token == cfg.Token && e.cfg.WoW == cfg.WoW {
 		e.cfg.Acked, e.cfg.Errors = cfg.Acked, cfg.Errors
 		e.cfg.ReportHash = cfg.ReportHash
+		if r.reported > 0 {
+			e.log("ok", fmt.Sprintf("Sent %d character%s to the site.", r.reported, map[bool]string{true: "", false: "s"}[r.reported == 1]))
+		}
+		for _, msg := range r.reportNotes {
+			e.log("warn", msg)
+		}
 		before := e.state.Status + "|" + e.state.Message
 		switch {
 		case errors.Is(err, errUnlinked):
 			e.cfg.Token = ""
+			e.cfg.ReportHash = ""
 			_ = saveConfig(e.cfg)
 			e.state.User, e.state.Guilds = "", []Guild{}
 			e.state.Status = ""
@@ -765,9 +793,6 @@ func (e *Engine) round() {
 			e.state.User, e.state.Guilds = r.user, r.guilds
 			if r.sent > 0 {
 				e.log("ok", fmt.Sprintf("Sent %d signup%s to the site.", r.sent, map[bool]string{true: "", false: "s"}[r.sent == 1]))
-			}
-			if r.reported > 0 {
-				e.log("ok", fmt.Sprintf("Sent %d character%s to the site.", r.reported, map[bool]string{true: "", false: "s"}[r.reported == 1]))
 			}
 			for _, msg := range r.refused {
 				e.log("warn", "A signup was not saved: "+msg)
