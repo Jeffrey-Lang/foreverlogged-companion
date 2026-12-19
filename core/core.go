@@ -9,6 +9,7 @@ package core
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,7 +26,8 @@ import (
 )
 
 // Version is a variable so a test build can pretend to be an older one (-ldflags "-X ...core.Version=1.0.0").
-var Version = "1.2.0"
+var Version = "1.3.0"
+
 const DefaultServer = "https://forever-logged.jefdev.nl"
 const Interval = 30 * time.Second
 
@@ -41,6 +43,7 @@ type Config struct {
 	AutostartSet bool `json:"autostartSet"`
 	// LastVersion is the version that ran last, to tell the player after an update.
 	LastVersion string `json:"lastVersion"`
+	ReportHash  string `json:"reportHash,omitempty"`
 }
 
 // Guild is one guild of the linked account, as the dashboard shows it.
@@ -228,6 +231,54 @@ func readOutbox(wow string) []entry {
 	return out
 }
 
+var reportPattern = regexp.MustCompile(`ForeverLoggedReport = "((?:[^"\\]|\\.)*)"`)
+
+func readReport(wow string) string {
+	files, _ := filepath.Glob(filepath.Join(wow, "WTF", "Account", "*", "SavedVariables", "ForeverLogged.lua"))
+	sort.Strings(files)
+	var parts []string
+	for _, file := range files {
+		b, err := os.ReadFile(file)
+		if err != nil {
+			continue
+		}
+		m := reportPattern.FindSubmatch(b)
+		if m == nil {
+			continue
+		}
+		if text := unescape.Replace(string(m[1])); strings.HasPrefix(text, "FR1^") {
+			parts = append(parts, text)
+		}
+	}
+	return strings.Join(parts, "~")
+}
+
+func sendReport(c *Config) (int, error) {
+	report := readReport(c.WoW)
+	if report == "" {
+		return 0, nil
+	}
+	sum := fmt.Sprintf("%x", sha256.Sum256([]byte(report)))
+	if sum == c.ReportHash {
+		return 0, nil
+	}
+	var res struct {
+		Saved []string
+	}
+	status, err := call("POST", c.Server+"/api/companion/report", c.Token, map[string]string{"text": report}, &res)
+	if err != nil {
+		return 0, fmt.Errorf("The site could not be reached. Check your internet connection.")
+	}
+	if status == 401 {
+		return 0, errUnlinked
+	}
+	if status != 200 {
+		return 0, nil
+	}
+	c.ReportHash = sum
+	return len(res.Saved), nil
+}
+
 func luaLong(s string) string {
 	return "[==[\n" + strings.ReplaceAll(s, "]==]", " ") + "]==]"
 }
@@ -301,11 +352,12 @@ func summary(text string) (string, []Guild) {
 }
 
 type result struct {
-	sent    int
-	refused []string
-	changed bool
-	user    string
-	guilds  []Guild
+	sent     int
+	refused  []string
+	changed  bool
+	user     string
+	guilds   []Guild
+	reported int
 }
 
 // cycle is one round: send what the addon saved, fetch what the site has, write it for the addon.
@@ -367,6 +419,13 @@ func cycle(c *Config) (result, error) {
 		}
 	}
 	c.Acked = keep
+	_ = saveConfig(*c)
+
+	reported, err := sendReport(c)
+	if err != nil {
+		return r, err
+	}
+	r.reported = reported
 	_ = saveConfig(*c)
 
 	var sync struct{ Text string }
@@ -680,6 +739,7 @@ func (e *Engine) round() {
 	// The player may have unlinked or changed folder while the round ran.
 	if e.cfg.Token == cfg.Token && e.cfg.WoW == cfg.WoW {
 		e.cfg.Acked, e.cfg.Errors = cfg.Acked, cfg.Errors
+		e.cfg.ReportHash = cfg.ReportHash
 		before := e.state.Status + "|" + e.state.Message
 		switch {
 		case errors.Is(err, errUnlinked):
@@ -701,6 +761,9 @@ func (e *Engine) round() {
 			e.state.User, e.state.Guilds = r.user, r.guilds
 			if r.sent > 0 {
 				e.log("ok", fmt.Sprintf("Sent %d signup%s to the site.", r.sent, map[bool]string{true: "", false: "s"}[r.sent == 1]))
+			}
+			if r.reported > 0 {
+				e.log("ok", fmt.Sprintf("Sent %d character%s to the site.", r.reported, map[bool]string{true: "", false: "s"}[r.reported == 1]))
 			}
 			for _, msg := range r.refused {
 				e.log("warn", "A signup was not saved: "+msg)
