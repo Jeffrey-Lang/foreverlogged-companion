@@ -109,7 +109,7 @@ func TestSendReportUnlinked(t *testing.T) {
 }
 
 func TestSendReportRetriesOn404And500(t *testing.T) {
-	for _, status := range []int{404, 503} {
+	for _, status := range []int{404, 429, 503} {
 		var got []string
 		srv := reportServer(t, status, `{}`, &got)
 		c := reportConfig(t, srv.URL)

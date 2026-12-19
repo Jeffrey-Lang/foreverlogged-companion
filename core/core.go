@@ -279,8 +279,8 @@ func sendReport(c *Config) (int, []string, error) {
 	if status == 401 {
 		return 0, nil, errUnlinked
 	}
-	if status == 404 || status >= 500 {
-		// A site without this route yet, or a hiccup: try again next round. Signups keep working.
+	if status == 404 || status == 408 || status == 429 || status >= 500 {
+		// A site without this route yet, a timeout, a rate limit or a hiccup: try again next round. Signups keep working.
 		return 0, nil, nil
 	}
 	c.ReportHash = sum
