@@ -47,10 +47,10 @@ type Config struct {
 	// ReportHash is the hash of the character report the site took last, so it is sent only when it changed.
 	ReportHash string `json:"reportHash,omitempty"`
 	// LootSent is the version of each loot award the site took, so it goes out once per version. LootRefused holds
-	// the awards it refused, "key@version" with the reason, so an unchanged refused award is never sent again. Both
-	// forget an award once the addon dropped it from its outbox (loot.go).
-	LootSent    map[string]int    `json:"lootSent,omitempty"`
-	LootRefused map[string]string `json:"lootRefused,omitempty"`
+	// the awards it refused, "key@version" with the reason and when, so an unchanged refused award goes again only a
+	// day later. Both forget an award once the addon dropped it from its outbox (loot.go).
+	LootSent    map[string]int         `json:"lootSent,omitempty"`
+	LootRefused map[string]LootRefusal `json:"lootRefused,omitempty"`
 }
 
 // Guild is one guild of the linked account, as the dashboard shows it.
@@ -112,7 +112,7 @@ func loadConfig() Config {
 		c.LootSent = map[string]int{}
 	}
 	if c.LootRefused == nil {
-		c.LootRefused = map[string]string{}
+		c.LootRefused = map[string]LootRefusal{}
 	}
 	if c.Server == "" {
 		c.Server = DefaultServer
@@ -786,7 +786,7 @@ func (e *Engine) round() {
 	for k, v := range e.cfg.LootSent {
 		cfg.LootSent[k] = v
 	}
-	cfg.LootRefused = map[string]string{}
+	cfg.LootRefused = map[string]LootRefusal{}
 	for k, v := range e.cfg.LootRefused {
 		cfg.LootRefused[k] = v
 	}
@@ -809,7 +809,8 @@ func (e *Engine) round() {
 		if r.looted > 0 {
 			e.log("ok", fmt.Sprintf("Sent %d loot award%s to the site.", r.looted, map[bool]string{true: "", false: "s"}[r.looted == 1]))
 		}
-		// A refusal is noted once (it is not sent again); trouble with the whole request only when it changes.
+		// A refusal is noted when the site gives it (an unchanged refused award goes again once a day); trouble with the
+		// whole request only when it changes.
 		lootTrouble := ""
 		for _, msg := range r.lootNotes {
 			if strings.HasPrefix(msg, "The site did not take the loot awards") {

@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // The loot council (addon 2.0). The master looter's addon keeps the awards the site has not confirmed yet in the
@@ -17,11 +18,12 @@ import (
 //
 // Records are split by ~, fields by ^, and text fields are %XX-encoded (the full format is in the site's
 // src/lib/addon/loot.ts). The companion posts new and changed awards to /api/companion/loot, which answers per
-// award: ok (the site has this version), refused with a reason (it never will) or retry (not now). It remembers
-// both in its settings, so an award goes out once per version and an unchanged refused one never again, and it
-// writes the refusals into the addon's data file as "loot:<key>^<reason>" lines of ForeverLoggedSyncErrors, which
-// the addon shows on its Loot tab as "Not accepted by the site". The addon drops an award once the sync's "a"
-// records confirm it; the companion then forgets it too.
+// award: ok (the site has this version), refused with a reason or retry (not now). It remembers both in its
+// settings, so an award goes out once per version and an unchanged refused one once a day: some refusals are the
+// player's to fix (claim the master looter on the Roster tab), so it posts it again 24 hours after the site refused
+// it, and every 24 hours while the site refuses it. It writes the refusals into the addon's data file as
+// "loot:<key>^<reason>" lines of ForeverLoggedSyncErrors, which the addon shows on its Loot tab as "Not accepted by
+// the site". The addon drops an award once the sync's "a" records confirm it; the companion then forgets it too.
 
 var lootPattern = regexp.MustCompile(`ForeverLoggedLoot = "((?:[^"\\]|\\.)*)"`)
 
@@ -30,6 +32,18 @@ const lootHeader = "FLA1"
 // lootBatch is how many awards go in one request (the site reads at most 50), lootBatchBytes how much text.
 const lootBatch = 50
 const lootBatchBytes = 150_000
+
+// lootRetry is how long a refused award waits before it goes once more.
+const lootRetry = 24 * time.Hour
+
+// now is the clock (tests set their own).
+var now = time.Now
+
+// LootRefusal is an award version the site refused: its reason and when.
+type LootRefusal struct {
+	Reason string    `json:"reason"`
+	At     time.Time `json:"at"`
+}
 
 type lootRecord struct {
 	Key     string
@@ -117,7 +131,7 @@ func sendLoot(c *Config) (int, []string, error) {
 		c.LootSent = map[string]int{}
 	}
 	if c.LootRefused == nil {
-		c.LootRefused = map[string]string{}
+		c.LootRefused = map[string]LootRefusal{}
 	}
 	if c.Errors == nil {
 		c.Errors = map[string]string{}
@@ -145,7 +159,8 @@ func sendLoot(c *Config) (int, []string, error) {
 		if v, ok := c.LootSent[r.Key]; ok && v >= r.Version {
 			continue
 		}
-		if _, ok := c.LootRefused[refusalID(r.Key, r.Version)]; ok {
+		// A refused version waits a day, then goes once more (the player may have fixed what the site refused).
+		if x, ok := c.LootRefused[refusalID(r.Key, r.Version)]; ok && now().Sub(x.At) < lootRetry {
 			continue
 		}
 		send = append(send, r)
@@ -197,13 +212,14 @@ func sendLoot(c *Config) (int, []string, error) {
 				if v, ok := c.LootSent[x.Key]; !ok || x.Version > v {
 					c.LootSent[x.Key] = x.Version
 				}
+				delete(c.LootRefused, refusalID(x.Key, x.Version))
 				taken++
 			case "refused":
 				reason := strings.Join(strings.Fields(x.Reason), " ")
 				if reason == "" {
 					reason = "The site did not accept this award."
 				}
-				c.LootRefused[refusalID(x.Key, x.Version)] = reason
+				c.LootRefused[refusalID(x.Key, x.Version)] = LootRefusal{Reason: reason, At: now()}
 				notes = append(notes, "An award was not accepted by the site: "+x.Key+": "+reason)
 			}
 		}
@@ -216,8 +232,8 @@ func sendLoot(c *Config) (int, []string, error) {
 		}
 	}
 	for _, r := range records {
-		if reason, ok := c.LootRefused[refusalID(r.Key, r.Version)]; ok {
-			c.Errors["loot:"+r.Key] = reason
+		if x, ok := c.LootRefused[refusalID(r.Key, r.Version)]; ok {
+			c.Errors["loot:"+r.Key] = x.Reason
 		}
 	}
 	return taken, notes, err
@@ -226,7 +242,7 @@ func sendLoot(c *Config) (int, []string, error) {
 // forgetLoot drops what the companion remembers about the loot outbox, for another account or site.
 func forgetLoot(c *Config) {
 	c.LootSent = map[string]int{}
-	c.LootRefused = map[string]string{}
+	c.LootRefused = map[string]LootRefusal{}
 	for id := range c.Errors {
 		if strings.HasPrefix(id, "loot:") {
 			delete(c.Errors, id)

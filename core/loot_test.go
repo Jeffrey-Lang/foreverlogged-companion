@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 // award is an A record of the add-on's loot outbox (addon/ForeverLogged/Loot/Store.lua on the site's repository).
@@ -169,7 +170,7 @@ func TestSendLootRemembersRefusalsAndTellsTheAddon(t *testing.T) {
 	if _, ok := c.LootRefused[lootKey(2)+"@1"]; !ok {
 		t.Fatalf("refusals = %v", c.LootRefused)
 	}
-	// The same refused version is never sent again, and the add-on keeps hearing about it.
+	// The same refused version is not sent again the same day, and the add-on keeps hearing about it.
 	for i := 0; i < 2; i++ {
 		if n, notes, _ := sendLoot(&c); n != 0 || notes != nil || len(srv.posts) != 1 {
 			t.Fatalf("round %d: sent %d, notes %q, %d posts", i, n, notes, len(srv.posts))
@@ -273,6 +274,42 @@ func TestSendLootNothingToSend(t *testing.T) {
 	c := lootConfig(t, srv.URL)
 	if n, notes, err := sendLoot(&c); n != 0 || notes != nil || err != nil || len(srv.posts) != 0 {
 		t.Fatalf("send = %d, %q, %v with %d posts", n, notes, err, len(srv.posts))
+	}
+}
+
+// A refusal the player can fix (claim the master looter on the Roster tab) is tried once more a day later, and every
+// day while the site refuses it.
+func TestSendLootRetriesARefusalOnceADay(t *testing.T) {
+	clock := time.Date(2026, 12, 21, 20, 0, 0, 0, time.UTC)
+	defer func(old func() time.Time) { now = old }(now)
+	now = func() time.Time { return clock }
+	srv := newLootServer(t)
+	srv.answer[lootKey(2)] = "refused:The master looter is not one of your characters on the site. Claim it on the Roster tab."
+	c := lootConfig(t, srv.URL, award(1, 1), award(2, 1))
+	if n, _, _ := sendLoot(&c); n != 1 || len(srv.posts) != 1 {
+		t.Fatalf("first round: sent %d, %d posts", n, len(srv.posts))
+	}
+	clock = clock.Add(23*time.Hour + 59*time.Minute)
+	if _, notes, _ := sendLoot(&c); notes != nil || len(srv.posts) != 1 {
+		t.Fatalf("within a day: notes %q, %d posts", notes, len(srv.posts))
+	}
+	// A day later it goes once more, alone; refused again, it waits another day and the add-on keeps the reason.
+	clock = clock.Add(2 * time.Minute)
+	if n, notes, _ := sendLoot(&c); n != 0 || len(notes) != 1 || len(srv.posts) != 2 || strings.Join(keysIn(srv.posts[1]), ",") != lootKey(2)+"@1" {
+		t.Fatalf("a day later: sent %d, notes %q, posts %q", n, notes, srv.posts)
+	}
+	clock = clock.Add(12 * time.Hour)
+	if _, _, _ = sendLoot(&c); len(srv.posts) != 2 || c.Errors["loot:"+lootKey(2)] == "" {
+		t.Fatalf("refused again: %d posts, errors %v", len(srv.posts), c.Errors)
+	}
+	// The player claimed the character: the next day the site takes it, and the refusal is gone.
+	delete(srv.answer, lootKey(2))
+	clock = clock.Add(12 * time.Hour)
+	if n, notes, _ := sendLoot(&c); n != 1 || notes != nil || len(srv.posts) != 3 {
+		t.Fatalf("fixed: sent %d, notes %q, %d posts", n, notes, len(srv.posts))
+	}
+	if len(c.LootRefused) != 0 || len(c.Errors) != 0 || c.LootSent[lootKey(2)] != 1 {
+		t.Fatalf("after the site took it: refused %v, errors %v, sent %v", c.LootRefused, c.Errors, c.LootSent)
 	}
 }
 
