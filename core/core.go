@@ -3,8 +3,9 @@
 // console program both drive it through Engine.
 //
 // A WoW addon cannot reach the internet. The companion writes what the site knows (consumable
-// list, teams, planned raids) into the addon's folder, where the game reads it at login and at
-// /reload, and it reads the signups the addon saved and sends them to the site.
+// list, teams, planned raids, the loot council) into the addon's folder, where the game reads it at
+// login and at /reload, and it reads what the addon saved (signups, the character report, the master
+// looter's awards) and sends it to the site.
 package core
 
 import (
@@ -26,7 +27,7 @@ import (
 )
 
 // Version is a variable so a test build can pretend to be an older one (-ldflags "-X ...core.Version=1.0.0").
-var Version = "1.3.0"
+var Version = "1.4.0"
 
 const DefaultServer = "https://forever-logged.jefdev.nl"
 const Interval = 30 * time.Second
@@ -45,6 +46,11 @@ type Config struct {
 	LastVersion string `json:"lastVersion"`
 	// ReportHash is the hash of the character report the site took last, so it is sent only when it changed.
 	ReportHash string `json:"reportHash,omitempty"`
+	// LootSent is the version of each loot award the site took, so it goes out once per version. LootRefused holds
+	// the awards it refused, "key@version" with the reason, so an unchanged refused award is never sent again. Both
+	// forget an award once the addon dropped it from its outbox (loot.go).
+	LootSent    map[string]int    `json:"lootSent,omitempty"`
+	LootRefused map[string]string `json:"lootRefused,omitempty"`
 }
 
 // Guild is one guild of the linked account, as the dashboard shows it.
@@ -101,6 +107,12 @@ func loadConfig() Config {
 	}
 	if c.Errors == nil {
 		c.Errors = map[string]string{}
+	}
+	if c.LootSent == nil {
+		c.LootSent = map[string]int{}
+	}
+	if c.LootRefused == nil {
+		c.LootRefused = map[string]string{}
 	}
 	if c.Server == "" {
 		c.Server = DefaultServer
@@ -375,6 +387,8 @@ type result struct {
 	guilds      []Guild
 	reported    int
 	reportNotes []string
+	looted      int
+	lootNotes   []string
 }
 
 // cycle is one round: send what the addon saved, fetch what the site has, write it for the addon.
@@ -445,6 +459,13 @@ func cycle(c *Config) (result, error) {
 	r.reported, r.reportNotes = reported, notes
 	_ = saveConfig(*c)
 
+	looted, lootNotes, err := sendLoot(c)
+	if err != nil {
+		return r, err
+	}
+	r.looted, r.lootNotes = looted, lootNotes
+	_ = saveConfig(*c)
+
 	var sync struct{ Text string }
 	status, err := call("GET", c.Server+"/api/companion/sync", c.Token, nil, &sync)
 	if err != nil {
@@ -483,6 +504,8 @@ type Engine struct {
 	OpenURL func(url string)
 	wake    chan struct{}
 	linking chan struct{} // closed to stop the link that is waiting
+	// lootTrouble is the last problem with the loot upload as a whole, so the same one is logged once.
+	lootTrouble string
 }
 
 func NewEngine(onChange func()) *Engine {
@@ -537,6 +560,7 @@ func (e *Engine) SetServer(server string) {
 	if v := strings.TrimRight(server, "/"); v != e.cfg.Server {
 		e.cfg.Server = v
 		e.cfg.ReportHash = ""
+		forgetLoot(&e.cfg)
 	}
 	e.state.Server = e.cfg.Server
 	_ = saveConfig(e.cfg)
@@ -685,6 +709,7 @@ func (e *Engine) Link() {
 					e.linking = nil
 					e.cfg.Token = got.Token
 					e.cfg.ReportHash = ""
+					forgetLoot(&e.cfg)
 					_ = saveConfig(e.cfg)
 					e.state.LinkCode, e.state.LinkURL = "", ""
 					e.state.Status, e.state.Message = "starting", "Linked. Syncing..."
@@ -720,6 +745,7 @@ func (e *Engine) Unlink() {
 	token, server := e.cfg.Token, e.cfg.Server
 	e.cfg.Token = ""
 	e.cfg.ReportHash = ""
+	forgetLoot(&e.cfg)
 	_ = saveConfig(e.cfg)
 	e.state.User, e.state.Guilds, e.state.LastSync = "", []Guild{}, ""
 	e.state.Status = ""
@@ -756,6 +782,14 @@ func (e *Engine) round() {
 	for k, v := range e.cfg.Errors {
 		cfg.Errors[k] = v
 	}
+	cfg.LootSent = map[string]int{}
+	for k, v := range e.cfg.LootSent {
+		cfg.LootSent[k] = v
+	}
+	cfg.LootRefused = map[string]string{}
+	for k, v := range e.cfg.LootRefused {
+		cfg.LootRefused[k] = v
+	}
 	e.mu.Unlock()
 
 	r, err := cycle(&cfg)
@@ -765,17 +799,35 @@ func (e *Engine) round() {
 	if e.cfg.Token == cfg.Token && e.cfg.WoW == cfg.WoW {
 		e.cfg.Acked, e.cfg.Errors = cfg.Acked, cfg.Errors
 		e.cfg.ReportHash = cfg.ReportHash
+		e.cfg.LootSent, e.cfg.LootRefused = cfg.LootSent, cfg.LootRefused
 		if r.reported > 0 {
 			e.log("ok", fmt.Sprintf("Sent %d character%s to the site.", r.reported, map[bool]string{true: "", false: "s"}[r.reported == 1]))
 		}
 		for _, msg := range r.reportNotes {
 			e.log("warn", msg)
 		}
+		if r.looted > 0 {
+			e.log("ok", fmt.Sprintf("Sent %d loot award%s to the site.", r.looted, map[bool]string{true: "", false: "s"}[r.looted == 1]))
+		}
+		// A refusal is noted once (it is not sent again); trouble with the whole request only when it changes.
+		lootTrouble := ""
+		for _, msg := range r.lootNotes {
+			if strings.HasPrefix(msg, "The site did not take the loot awards") {
+				lootTrouble = msg
+				continue
+			}
+			e.log("warn", msg)
+		}
+		if lootTrouble != "" && lootTrouble != e.lootTrouble {
+			e.log("warn", lootTrouble)
+		}
+		e.lootTrouble = lootTrouble
 		before := e.state.Status + "|" + e.state.Message
 		switch {
 		case errors.Is(err, errUnlinked):
 			e.cfg.Token = ""
 			e.cfg.ReportHash = ""
+			forgetLoot(&e.cfg)
 			_ = saveConfig(e.cfg)
 			e.state.User, e.state.Guilds = "", []Guild{}
 			e.state.Status = ""
