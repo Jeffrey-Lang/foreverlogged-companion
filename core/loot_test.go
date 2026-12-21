@@ -389,3 +389,129 @@ func TestCycleSendsLootAndWritesRefusals(t *testing.T) {
 		t.Fatalf("companion.json = %s", saved)
 	}
 }
+
+// lootEngine is an engine linked to server, with a game folder that has the addon and a loot memory to forget.
+func lootEngine(t *testing.T, server string) *Engine {
+	t.Helper()
+	wow := t.TempDir()
+	addon := filepath.Join(wow, "Interface", "AddOns", "ForeverLogged")
+	if err := os.MkdirAll(addon, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(addon, "ForeverLogged.toc"), []byte("## Title: ForeverLogged\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FOREVERLOGGED_CONFIG", filepath.Join(t.TempDir(), "companion.json"))
+	if err := saveConfig(Config{Server: server, Token: "flc_x", WoW: wow}); err != nil {
+		t.Fatal(err)
+	}
+	e := NewEngine(nil)
+	e.mu.Lock()
+	e.cfg.LootSent = map[string]int{lootKey(1): 1}
+	e.cfg.LootRefused = map[string]LootRefusal{lootKey(2) + "@1": {Reason: "No.", At: now()}}
+	e.cfg.Errors = map[string]string{"loot:" + lootKey(2): "No.", "sig1": "A signup error stays."}
+	_ = saveConfig(e.cfg)
+	e.mu.Unlock()
+	return e
+}
+
+// forgotLoot fails unless the engine, and its settings file, forgot the loot outbox but kept the signup error.
+func forgotLoot(t *testing.T, e *Engine, when string) {
+	t.Helper()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.cfg.LootSent) != 0 || len(e.cfg.LootRefused) != 0 || e.cfg.Errors["loot:"+lootKey(2)] != "" || e.cfg.Errors["sig1"] == "" {
+		t.Fatalf("%s: sent %v, refused %v, errors %v", when, e.cfg.LootSent, e.cfg.LootRefused, e.cfg.Errors)
+	}
+	if saved := loadConfig(); len(saved.LootSent) != 0 || len(saved.LootRefused) != 0 {
+		t.Fatalf("%s: companion.json still has sent %v, refused %v", when, saved.LootSent, saved.LootRefused)
+	}
+}
+
+func TestEngineForgetsLootForAnotherServer(t *testing.T) {
+	e := lootEngine(t, "http://127.0.0.1:1")
+	e.SetServer("http://127.0.0.1:1/")
+	if len(e.cfg.LootSent) != 1 {
+		t.Fatalf("the same server forgot the loot: %v", e.cfg.LootSent)
+	}
+	e.SetServer("http://127.0.0.1:2")
+	forgotLoot(t, e, "another server")
+}
+
+func TestEngineForgetsLootOnUnlink(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) }))
+	defer srv.Close()
+	e := lootEngine(t, srv.URL)
+	e.Unlink()
+	forgotLoot(t, e, "unlink")
+}
+
+func TestEngineForgetsLootWhenTheSiteUnlinksIt(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusUnauthorized) }))
+	defer srv.Close()
+	e := lootEngine(t, srv.URL)
+	e.round()
+	if e.cfg.Token != "" {
+		t.Fatal("still linked after a 401")
+	}
+	forgotLoot(t, e, "unlinked by the site")
+}
+
+func TestEngineForgetsLootOnLink(t *testing.T) {
+	defer func(old time.Duration) { linkPoll = old }(linkPoll)
+	linkPoll = 10 * time.Millisecond
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/companion/link":
+			_, _ = w.Write([]byte(`{"code":"ABCD","secret":"s","url":"http://example.test/link"}`))
+		case "/api/companion/token":
+			_, _ = w.Write([]byte(`{"token":"flc_new"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	e := lootEngine(t, srv.URL)
+	e.mu.Lock()
+	e.cfg.Token = ""
+	e.mu.Unlock()
+	e.Link()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		e.mu.Lock()
+		linked := e.cfg.Token == "flc_new"
+		e.mu.Unlock()
+		if linked {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("never linked")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	forgotLoot(t, e, "link")
+}
+
+// The player points the companion at another site while a round runs: the round does not bring back what the old
+// site took.
+func TestEngineRoundDuringAServerChangeKeepsNoLoot(t *testing.T) {
+	var e *Engine
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/companion/loot":
+			e.SetServer("http://127.0.0.1:2")
+			_, _ = w.Write([]byte(`{"results":[{"key":"` + lootKey(3) + `","version":1,"status":"ok"}]}`))
+		case "/api/companion/sync":
+			_, _ = w.Write([]byte(`{"text":"FS1^1800000000^Jef"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	e = lootEngine(t, srv.URL)
+	writeSaved(t, e.cfg.WoW, "A", lootFile(award(3, 1)))
+	e.round()
+	forgotLoot(t, e, "a round during a server change")
+}

@@ -32,6 +32,9 @@ var Version = "1.4.0"
 const DefaultServer = "https://forever-logged.jefdev.nl"
 const Interval = 30 * time.Second
 
+// linkPoll is how often a waiting link asks the site whether its code was approved.
+var linkPoll = 3 * time.Second
+
 type Config struct {
 	Server string            `json:"server"`
 	Token  string            `json:"token"`
@@ -683,7 +686,7 @@ func (e *Engine) Link() {
 		}
 
 		deadline := time.After(15 * time.Minute)
-		tick := time.NewTicker(3 * time.Second)
+		tick := time.NewTicker(linkPoll)
 		defer tick.Stop()
 		for {
 			select {
@@ -795,8 +798,9 @@ func (e *Engine) round() {
 	r, err := cycle(&cfg)
 
 	e.mu.Lock()
-	// The player may have unlinked or changed folder while the round ran.
-	if e.cfg.Token == cfg.Token && e.cfg.WoW == cfg.WoW {
+	// The player may have unlinked, changed folder or pointed the companion at another site while the round ran: then
+	// what this round learned (the old site's loot answers too) is not kept.
+	if e.cfg.Token == cfg.Token && e.cfg.WoW == cfg.WoW && e.cfg.Server == cfg.Server {
 		e.cfg.Acked, e.cfg.Errors = cfg.Acked, cfg.Errors
 		e.cfg.ReportHash = cfg.ReportHash
 		e.cfg.LootSent, e.cfg.LootRefused = cfg.LootSent, cfg.LootRefused
@@ -858,6 +862,9 @@ func (e *Engine) round() {
 		if after := e.state.Status + "|" + e.state.Message; after != before && (e.state.Status == "error" || e.state.Status == "noaddon") {
 			e.log("error", e.state.Message)
 		}
+	} else {
+		// The round saved the settings it started with: write the current ones again.
+		_ = saveConfig(e.cfg)
 	}
 	e.mu.Unlock()
 	e.onChange()
