@@ -49,10 +49,11 @@ type Config struct {
 	LastVersion string `json:"lastVersion"`
 	// ReportHash is the hash of the character report the site took last, so it is sent only when it changed.
 	ReportHash string `json:"reportHash,omitempty"`
-	// LootSent is the version of each loot award the site took, so it goes out once per version. LootRefused holds
-	// the awards it refused, "key@version" with the reason and when, so an unchanged refused award goes again only a
-	// day later. Both forget an award once the addon dropped it from its outbox (loot.go).
-	LootSent    map[string]int         `json:"lootSent,omitempty"`
+	// LootSent is the version of each loot award the site took and when it was posted, so it goes out once per
+	// version (and again when it is still in the outbox a week later). LootRefused holds the awards it refused,
+	// "key@version" with the reason and when, so an unchanged refused award goes again only a day later. Both forget
+	// an award once the addon dropped it from its outbox (loot.go).
+	LootSent    map[string]LootTaken   `json:"lootSent,omitempty"`
 	LootRefused map[string]LootRefusal `json:"lootRefused,omitempty"`
 }
 
@@ -112,7 +113,7 @@ func loadConfig() Config {
 		c.Errors = map[string]string{}
 	}
 	if c.LootSent == nil {
-		c.LootSent = map[string]int{}
+		c.LootSent = map[string]LootTaken{}
 	}
 	if c.LootRefused == nil {
 		c.LootRefused = map[string]LootRefusal{}
@@ -785,7 +786,7 @@ func (e *Engine) round() {
 	for k, v := range e.cfg.Errors {
 		cfg.Errors[k] = v
 	}
-	cfg.LootSent = map[string]int{}
+	cfg.LootSent = map[string]LootTaken{}
 	for k, v := range e.cfg.LootSent {
 		cfg.LootSent[k] = v
 	}

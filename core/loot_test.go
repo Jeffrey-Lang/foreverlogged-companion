@@ -308,8 +308,52 @@ func TestSendLootRetriesARefusalOnceADay(t *testing.T) {
 	if n, notes, _ := sendLoot(&c); n != 1 || notes != nil || len(srv.posts) != 3 {
 		t.Fatalf("fixed: sent %d, notes %q, %d posts", n, notes, len(srv.posts))
 	}
-	if len(c.LootRefused) != 0 || len(c.Errors) != 0 || c.LootSent[lootKey(2)] != 1 {
+	if len(c.LootRefused) != 0 || len(c.Errors) != 0 || c.LootSent[lootKey(2)].Version != 1 {
 		t.Fatalf("after the site took it: refused %v, errors %v, sent %v", c.LootRefused, c.Errors, c.LootSent)
+	}
+}
+
+// An award the site took stays in the add-on's outbox until a sync confirms it. When that never comes (the sync's a
+// records cover 30 days of uploads), the companion posts it again 7 days after the site took it: the site keeps it and
+// notes the upload, and the next sync confirms it.
+func TestSendLootPostsATakenAwardAgainAfterAWeek(t *testing.T) {
+	clock := time.Date(2026, 12, 21, 20, 0, 0, 0, time.UTC)
+	defer func(old func() time.Time) { now = old }(now)
+	now = func() time.Time { return clock }
+	srv := newLootServer(t)
+	c := lootConfig(t, srv.URL, award(1, 1), award(2, 1))
+	if n, _, _ := sendLoot(&c); n != 2 || len(srv.posts) != 1 {
+		t.Fatalf("first round: sent %d, %d posts", n, len(srv.posts))
+	}
+	if got := c.LootSent[lootKey(1)]; got.Version != 1 || !got.At.Equal(clock) {
+		t.Fatalf("remembered %+v, want version 1 at %v", got, clock)
+	}
+	clock = clock.Add(7*24*time.Hour - time.Minute)
+	if n, _, _ := sendLoot(&c); n != 0 || len(srv.posts) != 1 {
+		t.Fatalf("within the week: sent %d, %d posts", n, len(srv.posts))
+	}
+	// The sync confirmed award 2 (the add-on dropped it); award 1 is still in the outbox a week later: it goes again.
+	writeSaved(t, c.WoW, "A", lootFile(award(1, 1)))
+	clock = clock.Add(2 * time.Minute)
+	if n, _, _ := sendLoot(&c); n != 1 || len(srv.posts) != 2 || strings.Join(keysIn(srv.posts[1]), ",") != lootKey(1)+"@1" {
+		t.Fatalf("a week later: sent %d, posts %q", n, srv.posts)
+	}
+	if got := c.LootSent[lootKey(1)]; !got.At.Equal(clock) {
+		t.Fatalf("the new post is remembered: %+v", got)
+	}
+	if n, _, _ := sendLoot(&c); n != 0 || len(srv.posts) != 2 {
+		t.Fatalf("right after: sent %d, %d posts", n, len(srv.posts))
+	}
+}
+
+// Settings from before the time was kept (a bare version per key) still load: such an award goes again once.
+func TestLootSentFromOlderSettings(t *testing.T) {
+	var c Config
+	if err := json.Unmarshal([]byte(`{"lootSent":{"`+lootKey(1)+`":2,"`+lootKey(2)+`":{"version":3,"at":"2026-12-21T20:00:00Z"}}}`), &c); err != nil {
+		t.Fatal(err)
+	}
+	if c.LootSent[lootKey(1)].Version != 2 || !c.LootSent[lootKey(1)].At.IsZero() || c.LootSent[lootKey(2)].Version != 3 {
+		t.Fatalf("loaded %+v", c.LootSent)
 	}
 }
 
@@ -407,7 +451,7 @@ func lootEngine(t *testing.T, server string) *Engine {
 	}
 	e := NewEngine(nil)
 	e.mu.Lock()
-	e.cfg.LootSent = map[string]int{lootKey(1): 1}
+	e.cfg.LootSent = map[string]LootTaken{lootKey(1): {Version: 1, At: now()}}
 	e.cfg.LootRefused = map[string]LootRefusal{lootKey(2) + "@1": {Reason: "No.", At: now()}}
 	e.cfg.Errors = map[string]string{"loot:" + lootKey(2): "No.", "sig1": "A signup error stays."}
 	_ = saveConfig(e.cfg)

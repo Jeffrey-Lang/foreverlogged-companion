@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -21,7 +22,8 @@ import (
 // award: ok (the site has this version), refused with a reason or retry (not now). It remembers both in its
 // settings, so an award goes out once per version and an unchanged refused one once a day: some refusals are the
 // player's to fix (claim the master looter on the Roster tab), so it posts it again 24 hours after the site refused
-// it, and every 24 hours while the site refuses it. It writes the refusals into the addon's data file as
+// it, and every 24 hours while the site refuses it. A taken award still in the outbox a week later (the sync never
+// confirmed it) goes again too: the site keeps it and notes the upload, and the next sync confirms it. It writes the refusals into the addon's data file as
 // "loot:<key>^<reason>" lines of ForeverLoggedSyncErrors, which the addon shows on its Loot tab as "Not accepted by
 // the site". The addon drops an award once the sync's "a" records confirm it; the companion then forgets it too.
 
@@ -36,6 +38,9 @@ const lootBatchBytes = 150_000
 // lootRetry is how long a refused award waits before it goes once more.
 const lootRetry = 24 * time.Hour
 
+// lootResend is how long an award the site took may stay in the outbox before it goes again.
+const lootResend = 7 * 24 * time.Hour
+
 // now is the clock (tests set their own).
 var now = time.Now
 
@@ -43,6 +48,28 @@ var now = time.Now
 type LootRefusal struct {
 	Reason string    `json:"reason"`
 	At     time.Time `json:"at"`
+}
+
+// LootTaken is the version of an award the site took, and when it was last posted.
+type LootTaken struct {
+	Version int       `json:"version"`
+	At      time.Time `json:"at"`
+}
+
+// UnmarshalJSON also reads settings from before the time was kept: a bare version (it then goes again once).
+func (t *LootTaken) UnmarshalJSON(b []byte) error {
+	var v int
+	if err := json.Unmarshal(b, &v); err == nil {
+		*t = LootTaken{Version: v}
+		return nil
+	}
+	type plain LootTaken
+	var p plain
+	if err := json.Unmarshal(b, &p); err != nil {
+		return err
+	}
+	*t = LootTaken(p)
+	return nil
 }
 
 type lootRecord struct {
@@ -128,7 +155,7 @@ func splitRefusal(id string) (string, int) {
 // again next round.
 func sendLoot(c *Config) (int, []string, error) {
 	if c.LootSent == nil {
-		c.LootSent = map[string]int{}
+		c.LootSent = map[string]LootTaken{}
 	}
 	if c.LootRefused == nil {
 		c.LootRefused = map[string]LootRefusal{}
@@ -156,7 +183,8 @@ func sendLoot(c *Config) (int, []string, error) {
 
 	var send []lootRecord
 	for _, r := range records {
-		if v, ok := c.LootSent[r.Key]; ok && v >= r.Version {
+		// Taken: not again, until it has stayed in the outbox a week (the sync never confirmed it).
+		if x, ok := c.LootSent[r.Key]; ok && x.Version >= r.Version && now().Sub(x.At) < lootResend {
 			continue
 		}
 		// A refused version waits a day, then goes once more (the player may have fixed what the site refused).
@@ -209,9 +237,11 @@ func sendLoot(c *Config) (int, []string, error) {
 		for _, x := range res.Results {
 			switch x.Status {
 			case "ok":
-				if v, ok := c.LootSent[x.Key]; !ok || x.Version > v {
-					c.LootSent[x.Key] = x.Version
+				got := LootTaken{Version: x.Version, At: now()}
+				if old, ok := c.LootSent[x.Key]; ok && old.Version > got.Version {
+					got.Version = old.Version
 				}
+				c.LootSent[x.Key] = got
 				delete(c.LootRefused, refusalID(x.Key, x.Version))
 				taken++
 			case "refused":
@@ -241,7 +271,7 @@ func sendLoot(c *Config) (int, []string, error) {
 
 // forgetLoot drops what the companion remembers about the loot outbox, for another account or site.
 func forgetLoot(c *Config) {
-	c.LootSent = map[string]int{}
+	c.LootSent = map[string]LootTaken{}
 	c.LootRefused = map[string]LootRefusal{}
 	for id := range c.Errors {
 		if strings.HasPrefix(id, "loot:") {
