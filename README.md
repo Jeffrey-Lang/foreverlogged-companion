@@ -5,7 +5,7 @@ A small desktop app for Windows and macOS that keeps the **ForeverLogged** World
 A WoW addon cannot reach the internet. The companion runs next to the game and does that part:
 
 - **Site to game.** It fetches your guild's consumable list, teams and planned raids and writes them into the addon's folder (`Interface/AddOns/ForeverLogged/CompanionData.lua`). The game reads that file at login and at `/reload`.
-- **Game to site.** It reads the raid signups the addon saved (`ForeverLoggedOutbox` in the saved variables, which the game writes at `/reload` and logout) and sends them to the site, and for a master looter the loot council's awards (`ForeverLoggedLoot`, since 1.4.0).
+- **Game to site.** It reads what the addon saved in its saved variables (which the game writes at `/reload` and logout) and sends it to the site: the raid signups you made in game (`ForeverLoggedOutbox`), the character report (`ForeverLoggedReport`: what the addon saw on your level-60 guild characters) and, new in 1.4.0, the loot council's awards of a master looter (`ForeverLoggedLoot`).
 
 It has a dashboard that shows whether it is in sync, a settings tab, and an icon in the system tray: closing the window keeps it syncing in the background. It starts with your computer, in the background, and keeps itself up to date; both can be turned off in its Settings.
 
@@ -19,9 +19,9 @@ Get the latest version from the [releases page](https://github.com/Jeffrey-Lang/
 ## How it works
 
 1. **Linking.** The companion asks the site for a code and opens the site in your browser. You sign in there and approve the code. The companion then receives a token and stores it in your user settings folder (`companion.json`, readable by your user only). You can unlink it in the app or on your account page on the site.
-2. **Syncing.** Every 30 seconds it sends any new signups and fetches your data. It rewrites the addon's data file only when something changed.
+2. **Syncing.** Every 30 seconds it sends any new signups, the character report when it changed, and (since 1.4.0) new loot awards, and fetches your data. It rewrites the addon's data file only when something changed.
 3. **Reading.** The addon picks the guild of the character you are logged in with and shows your teams and the calendar.
-4. **Loot awards.** Each award goes to the site once per version (`POST /api/companion/loot`). The site answers per award: taken, refused with a reason (for example when the master looter is not your character on the site), or try again later. The companion remembers refused awards in its settings file and sends an unchanged one again only a day later (some refusals are yours to fix, such as claiming the master looter on the site), and then once a day while the site refuses it; it writes the reason into the addon's data file, and the addon shows the award as "Not accepted by the site" on its Loot tab. Once the site has an award, the addon drops it from its saved variables and the companion forgets it.
+4. **Loot awards** (new in 1.4.0). Each award goes to the site once per version (`POST /api/companion/loot`). The site answers per award: taken, refused with a reason (for example when the master looter is not your character on the site), or try again later. The companion remembers refused awards in its settings file and sends an unchanged one again only a day later (some refusals are yours to fix, such as claiming the master looter on the site), and then once a day while the site refuses it; it writes the reason into the addon's data file, and the addon shows the award as "Not accepted by the site" on its Loot tab. Once the site has an award, the addon drops it from its saved variables and the companion forgets it. An award the site took that is still in the saved variables a week later goes once more, so the site confirms it again with the next sync.
 
 The companion can read what your account can see of your guilds, and sign your own characters up for raids. Nothing else.
 
@@ -32,7 +32,8 @@ The companion talks to the ForeverLogged site it is linked to (`https://forever-
 - the name of your computer, once, when you link it, so you can recognise it on your account page;
 - its access token with every request;
 - the raid signups you made in game (character name, raid, status);
-- if you were the master looter of a loot council session: the awards you made (item, winner, answer or reason, time, instance and boss, the votes and who cast them unless your guild votes anonymously, the notes, and the other candidates' answers).
+- the character report: what the addon saw on your level-60 guild characters (name, class, level and guild; the tracked consumables and items in your bags, bank and keyring and what you wear; tracked reputations and completed tracked quests; your raid lockouts);
+- new in 1.4.0, if you were the master looter of a loot council session: the awards you made (item, winner, answer or reason, time, instance and boss, the votes and who cast them unless your guild votes anonymously, the notes, and the other candidates' answers).
 
 The full privacy policy of the site, the addon and this app is at <https://forever-logged.jefdev.nl/privacy>.
 
