@@ -13,7 +13,8 @@ import (
 
 // Real pulls, part two: the marks the addon saved in ForeverLoggedMarks ("<id>^<character>^<at>^<cancelled 0|1>", split
 // by ~), which the game writes at /reload and logout, and sending both kinds to the site (POST /api/companion/marks).
-// The site knows a mark it already has (the same character within 10 seconds), so sending one twice is harmless.
+// The site knows a copy it already has (the same path at the same time, or the other path's copy of the same press
+// within 10 seconds), so sending one again is harmless.
 
 // MarksEvery is how often the companion looks for real pulls.
 const MarksEvery = 5 * time.Second
@@ -103,6 +104,12 @@ func postMarks(server, token string, marks []markOut) ([]markResult, int, error)
 // giveUpAfter is how long a real pull the site keeps asking to send again is tried.
 const giveUpAfter = time.Hour
 
+// After backoffAfter failed requests in a row the companion waits backoffFor before it tries again.
+const (
+	backoffAfter = 3
+	backoffFor   = 60 * time.Second
+)
+
 // markLabel names a real pull in the log: its time, with the date when it is not from today.
 func markLabel(atMs int64, cancelled bool, now time.Time) string {
 	label := "Real pull "
@@ -177,6 +184,8 @@ func (e *Engine) marksTick(now time.Time) {
 		e.chat = chatTail{}
 		e.markQueue = nil
 		e.marksTrouble = ""
+		e.marksFailures = 0
+		e.marksNext = time.Time{}
 		e.markSent = map[string]bool{}
 		e.savedSeen = map[string]time.Time{}
 	}
@@ -221,8 +230,8 @@ func (e *Engine) marksTick(now time.Time) {
 			e.markQueue = append(e.markQueue, queuedMark{first: now, key: key, out: markOut{Character: c, At: s.At.UnixMilli(), Kind: "mark", Cancelled: s.Cancelled, Source: "saved"}})
 		}
 	}
-	if len(e.markQueue) == 0 {
-		return
+	if len(e.markQueue) == 0 || now.Before(e.marksNext) {
+		return // nothing to send, or backing off after failures (the chat log was still read)
 	}
 	batch := e.markQueue
 	if len(batch) > maxMarks {
@@ -236,6 +245,11 @@ func (e *Engine) marksTick(now time.Time) {
 	if err != nil {
 		if errors.Is(err, errUnlinked) {
 			return // the queue stays; the round handles unlinking
+		}
+		e.marksFailures++
+		if e.marksFailures >= backoffAfter {
+			e.marksNext = now.Add(backoffFor)
+			e.marksFailures = 0
 		}
 		e.mu.Lock()
 		if status == 400 || status == 413 {
@@ -265,6 +279,8 @@ func (e *Engine) marksTick(now time.Time) {
 		return
 	}
 	e.marksTrouble = ""
+	e.marksFailures = 0
+	e.marksNext = time.Time{}
 	e.markQueue = e.markQueue[len(batch):]
 	var again []queuedMark // the site could not store these now: they go first next time
 	e.mu.Lock()

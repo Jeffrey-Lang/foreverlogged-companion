@@ -455,3 +455,28 @@ func TestMarkLabel(t *testing.T) {
 		t.Errorf("cancelled: %q", got)
 	}
 }
+
+func TestMarksTickBacksOffAfterThreeFailures(t *testing.T) {
+	s := newMarksServer(t)
+	e, wow := marksEngine(t, s.URL)
+	now := time.Date(2026, 12, 24, 20, 15, 0, 0, time.Local)
+	chat := filepath.Join(wow, "Logs", "WoWChatLog.txt")
+	writeChat(t, chat, "")
+	e.marksTick(now)
+	s.status = 500
+	appendChat(t, chat, "12/24 20:14:03.000  "+chatLeader+realPullText+"\n")
+	for i := 0; i < 3; i++ {
+		e.marksTick(now)
+	}
+	if len(s.posts) != 3 {
+		t.Fatalf("posts = %d", len(s.posts))
+	}
+	e.marksTick(now)
+	if len(s.posts) != 3 {
+		t.Fatalf("a post during the back-off: %d", len(s.posts))
+	}
+	e.marksTick(now.Add(61 * time.Second))
+	if len(s.posts) != 4 {
+		t.Fatalf("no post after the back-off: %d", len(s.posts))
+	}
+}

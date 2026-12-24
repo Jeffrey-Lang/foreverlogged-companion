@@ -520,6 +520,9 @@ type Engine struct {
 	// logged once.
 	marksFor     string
 	marksTrouble string
+	// After repeated failed requests the next try waits (marksNext).
+	marksFailures int
+	marksNext     time.Time
 }
 
 func NewEngine(onChange func()) *Engine {
