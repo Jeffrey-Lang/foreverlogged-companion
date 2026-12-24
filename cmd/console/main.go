@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"sync"
 	"time"
 
 	"foreverlogged/companion/core"
@@ -23,7 +24,10 @@ func main() {
 	fmt.Println("ForeverLogged companion " + core.Version + " (console)")
 	shown, code := 0, ""
 	var engine *core.Engine
+	var printMu sync.Mutex // the engine calls back from more than one goroutine
 	print := func() {
+		printMu.Lock()
+		defer printMu.Unlock()
 		if engine == nil {
 			return
 		}

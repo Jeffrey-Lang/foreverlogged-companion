@@ -516,6 +516,10 @@ type Engine struct {
 	markQueue []queuedMark
 	markSent  map[string]bool
 	savedSeen map[string]time.Time
+	// marksFor is the link (server and token) the above belongs to; marksTrouble the last whole-request problem, so it is
+	// logged once.
+	marksFor     string
+	marksTrouble string
 }
 
 func NewEngine(onChange func()) *Engine {

@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -79,30 +80,48 @@ type markResult struct {
 	Retry  bool   `json:"retry"`
 }
 
-// postMarks sends real pulls to the site and returns its answer per mark, in order. An error when the site could not be
-// reached or did not answer as expected (errUnlinked on 401): the caller tries again later.
-func postMarks(server, token string, marks []markOut) ([]markResult, error) {
+// postMarks sends real pulls to the site and returns its answer per mark, in order, and the HTTP status (0 when the
+// site could not be reached). An error when the site did not answer as expected (errUnlinked on 401): the caller
+// decides from the status what to do with the marks.
+func postMarks(server, token string, marks []markOut) ([]markResult, int, error) {
 	var res struct {
 		Results []markResult `json:"results"`
 	}
 	status, err := call("POST", server+"/api/companion/marks", token, map[string]any{"entries": marks}, &res)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if status == 401 {
-		return nil, errUnlinked
+		return nil, status, errUnlinked
 	}
 	if status != 200 || len(res.Results) != len(marks) {
-		return nil, fmt.Errorf("the site answered %d", status)
+		return nil, status, fmt.Errorf("the site answered %d", status)
 	}
-	return res.Results, nil
+	return res.Results, status, nil
+}
+
+// giveUpAfter is how long a real pull the site keeps asking to send again is tried.
+const giveUpAfter = time.Hour
+
+// markLabel names a real pull in the log: its time, with the date when it is not from today.
+func markLabel(atMs int64, cancelled bool, now time.Time) string {
+	label := "Real pull "
+	if cancelled {
+		label = "Cancelled real pull "
+	}
+	at := time.UnixMilli(atMs).In(now.Location())
+	if at.Year() == now.Year() && at.YearDay() == now.YearDay() {
+		return label + at.Format("15:04")
+	}
+	return label + at.Format("2 Jan 15:04")
 }
 
 // queuedMark is a real pull waiting to be sent.
 type queuedMark struct {
-	out  markOut
-	key  string // a saved mark: its id and state, so it goes once per session; "" for one from the chat log
-	told bool   // the "not sent yet" line is in the log already
+	out   markOut
+	key   string    // a saved mark: its id and state, so it goes once per session; "" for one from the chat log
+	told  bool      // the "not sent yet" line is in the log already
+	first time.Time // when it was queued
 }
 
 // officerCharacters lists the player's characters in the guilds where they are owner or officer: only those can mark
@@ -152,6 +171,18 @@ func (e *Engine) marksTick(now time.Time) {
 	if wow == "" || token == "" {
 		return
 	}
+	if link := server + "|" + token; link != e.marksFor {
+		// Another link: start over.
+		e.marksFor = link
+		e.chat = chatTail{}
+		e.markQueue = nil
+		e.marksTrouble = ""
+		e.markSent = map[string]bool{}
+		e.savedSeen = map[string]time.Time{}
+	}
+	if len(mine) == 0 {
+		return // the first sync has not told which characters can mark real pulls yet
+	}
 	path := filepath.Join(wow, "Logs", "WoWChatLog.txt")
 	if e.chat.path != path {
 		e.chat = chatTail{path: path}
@@ -165,7 +196,7 @@ func (e *Engine) marksTick(now time.Time) {
 		if m.Cancel {
 			kind = "cancel"
 		}
-		e.markQueue = append(e.markQueue, queuedMark{out: markOut{Character: c, At: m.At.UnixMilli(), Kind: kind, Source: "chat"}})
+		e.markQueue = append(e.markQueue, queuedMark{first: now, out: markOut{Character: c, At: m.At.UnixMilli(), Kind: kind, Source: "chat"}})
 	}
 	if e.savedChanged(wow) {
 		for _, s := range readSavedMarks(wow) {
@@ -173,11 +204,21 @@ func (e *Engine) marksTick(now time.Time) {
 			if e.markSent[key] || e.isQueued(key) {
 				continue
 			}
-			c := ownCharacter(s.Character, mine)
-			if c == "" {
-				c = s.Character // not known from the sync (yet): the site says why it refuses it
+			name := strings.TrimSpace(s.Character)
+			if name == "" || len(name) > 60 {
+				e.markSent[key] = true
+				continue
 			}
-			e.markQueue = append(e.markQueue, queuedMark{key: key, out: markOut{Character: c, At: s.At.UnixMilli(), Kind: "mark", Cancelled: s.Cancelled, Source: "saved"}})
+			c := ownCharacter(name, mine)
+			if c == "" {
+				e.markSent[key] = true
+				e.mu.Lock()
+				e.log("warn", markLabel(s.At.UnixMilli(), s.Cancelled, now)+" by "+name+" not sent: not one of your characters in a guild where you are owner or officer on the site.")
+				e.mu.Unlock()
+				e.onChange()
+				continue
+			}
+			e.markQueue = append(e.markQueue, queuedMark{first: now, key: key, out: markOut{Character: c, At: s.At.UnixMilli(), Kind: "mark", Cancelled: s.Cancelled, Source: "saved"}})
 		}
 	}
 	if len(e.markQueue) == 0 {
@@ -191,21 +232,53 @@ func (e *Engine) marksTick(now time.Time) {
 	for i, q := range batch {
 		outs[i] = q.out
 	}
-	results, err := postMarks(server, token, outs)
+	results, status, err := postMarks(server, token, outs)
 	if err != nil {
-		return // the queue stays for the next tick; an unlinked companion is noticed by the round
+		if errors.Is(err, errUnlinked) {
+			return // the queue stays; the round handles unlinking
+		}
+		e.mu.Lock()
+		if status == 400 || status == 413 {
+			for _, q := range batch {
+				if q.key != "" {
+					e.markSent[q.key] = true
+				}
+			}
+			e.markQueue = e.markQueue[len(batch):]
+			plural := "s"
+			if len(batch) == 1 {
+				plural = ""
+			}
+			e.log("warn", fmt.Sprintf("Dropped %d real pull%s the site could not read (it answered %d).", len(batch), plural, status))
+		} else {
+			msg := "Real pulls are waiting: the site could not be reached."
+			if status != 0 {
+				msg = fmt.Sprintf("Real pulls are waiting: the site answered %d.", status)
+			}
+			if msg != e.marksTrouble {
+				e.marksTrouble = msg
+				e.log("warn", msg)
+			}
+		}
+		e.mu.Unlock()
+		e.onChange()
+		return
 	}
+	e.marksTrouble = ""
 	e.markQueue = e.markQueue[len(batch):]
 	var again []queuedMark // the site could not store these now: they go first next time
 	e.mu.Lock()
 	for i, r := range results {
 		q := batch[i]
-		label := "Real pull "
-		if q.out.Kind == "cancel" || q.out.Cancelled {
-			label = "Cancelled real pull "
-		}
-		label += time.UnixMilli(q.out.At).Format("15:04")
+		label := markLabel(q.out.At, q.out.Kind == "cancel" || q.out.Cancelled, now)
 		if r.Retry {
+			if now.Sub(q.first) > giveUpAfter {
+				if q.key != "" {
+					e.markSent[q.key] = true
+				}
+				e.log("warn", label+" given up: the site could not store it for an hour.")
+				continue
+			}
 			if !q.told {
 				e.log("warn", label+" not sent yet: "+r.Error+" Trying again.")
 				q.told = true

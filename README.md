@@ -36,7 +36,7 @@ The companion talks to the ForeverLogged site it is linked to (`https://forever-
 - the raid signups you made in game (character name, raid, status);
 - the character report: what the addon saw on your level-60 guild characters (name, class, level and guild; the tracked consumables and items in your bags, bank and keyring and what you wear; tracked reputations and completed tracked quests; your raid lockouts);
 - new in 1.4.0, if you were the master looter of a loot council session: the awards you made (item, winner, answer or reason, time, instance and boss, the votes and who cast them unless your guild votes anonymously, the notes, and the other candidates' answers).
-- new in 1.5.0, if you are an owner or officer of a guild on the site: the real pulls you mark in game (your character and the time).
+- new in 1.5.0: the real pulls you mark in game (your character, the time, and whether you cancelled it), only for your characters in guilds where you are an owner or officer on the site.
 
 The full privacy policy of the site, the addon and this app is at <https://forever-logged.jefdev.nl/privacy>.
 

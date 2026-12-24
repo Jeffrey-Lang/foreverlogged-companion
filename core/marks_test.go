@@ -2,10 +2,12 @@ package core
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -219,5 +221,237 @@ func TestMarksTickWithoutALink(t *testing.T) {
 	e.marksTick(time.Now())
 	if len(s.posts) != 0 {
 		t.Fatalf("an unlinked companion sends nothing: %+v", s.posts)
+	}
+}
+
+func hasLog(e *Engine, text string) int {
+	n := 0
+	for _, l := range e.State().Log {
+		if l.Text == text {
+			n++
+		}
+	}
+	return n
+}
+
+const chatLeader = "[Raid Leader] Jef Dev: "
+
+func TestMarksTickWaitsForTheFirstSync(t *testing.T) {
+	s := newMarksServer(t)
+	e, wow := marksEngine(t, s.URL)
+	e.mu.Lock()
+	e.state.Guilds = nil
+	e.mu.Unlock()
+	writeSaved(t, wow, "A", `ForeverLoggedMarks = "Jef Dev-1800000000^jef dev^1800000000^0"`+"\n")
+	e.marksTick(time.Now())
+	if len(s.posts) != 0 {
+		t.Fatalf("posts before the sync: %+v", s.posts)
+	}
+	e.mu.Lock()
+	e.state.Guilds = []Guild{{Name: "Exsul", Role: "officer", Characters: []string{"Jef Dev"}}}
+	e.mu.Unlock()
+	e.marksTick(time.Now())
+	if len(s.posts) != 1 || s.posts[0][0].Character != "Jef Dev" || s.posts[0][0].Source != "saved" {
+		t.Fatalf("posts = %+v", s.posts)
+	}
+}
+
+func TestMarksTickSendsBatchesOfTwenty(t *testing.T) {
+	s := newMarksServer(t)
+	e, wow := marksEngine(t, s.URL)
+	now := time.Date(2026, 12, 24, 20, 15, 0, 0, time.Local)
+	chat := filepath.Join(wow, "Logs", "WoWChatLog.txt")
+	writeChat(t, chat, "")
+	e.marksTick(now)
+	var lines strings.Builder
+	for i := 0; i < 25; i++ {
+		fmt.Fprintf(&lines, "12/24 20:14:%02d.000  %s%s\n", i, chatLeader, realPullText)
+	}
+	appendChat(t, chat, lines.String())
+	e.marksTick(now)
+	e.marksTick(now)
+	if len(s.posts) != 2 || len(s.posts[0]) != 20 || len(s.posts[1]) != 5 {
+		t.Fatalf("posts = %d", len(s.posts))
+	}
+	all := append(append([]markOut{}, s.posts[0]...), s.posts[1]...)
+	for i, m := range all {
+		if want := time.Date(2026, 12, 24, 20, 14, i, 0, time.Local).UnixMilli(); m.At != want {
+			t.Fatalf("entry %d at %d, want %d", i, m.At, want)
+		}
+	}
+}
+
+func TestMarksTickMixedAnswers(t *testing.T) {
+	s := newMarksServer(t)
+	e, wow := marksEngine(t, s.URL)
+	now := time.Date(2026, 12, 24, 20, 15, 0, 0, time.Local)
+	chat := filepath.Join(wow, "Logs", "WoWChatLog.txt")
+	writeChat(t, chat, "")
+	e.marksTick(now)
+	first := time.Date(2026, 12, 24, 20, 14, 1, 0, time.Local).UnixMilli()
+	second := time.Date(2026, 12, 24, 20, 14, 31, 0, time.Local).UnixMilli()
+	s.answer = func(m markOut) markResult {
+		switch m.At {
+		case first:
+			return markResult{OK: false, Retry: true, Error: "later"}
+		case second:
+			return markResult{OK: true, Status: "new"}
+		}
+		return markResult{OK: false, Error: "no"}
+	}
+	appendChat(t, chat, "12/24 20:14:01.000  "+chatLeader+realPullText+"\n12/24 20:14:31.000  "+chatLeader+realPullText+"\n12/24 20:15:01.000  "+chatLeader+realPullText+"\n")
+	e.marksTick(now)
+	e.marksTick(now)
+	if len(s.posts) != 2 || len(s.posts[1]) != 1 || s.posts[1][0].At != first {
+		t.Fatalf("posts = %+v", s.posts)
+	}
+	if hasLog(e, "Real pull 20:15 not accepted: no") != 1 {
+		t.Fatalf("log: %+v", e.State().Log)
+	}
+}
+
+func TestMarksTickSavedMarkOfAnotherCharacterIsNotSent(t *testing.T) {
+	s := newMarksServer(t)
+	e, wow := marksEngine(t, s.URL)
+	writeSaved(t, wow, "A", `ForeverLoggedMarks = "Alt Char-1800000000^Alt Char^1800000000^0"`+"\n")
+	now := time.Date(2026, 12, 24, 20, 15, 0, 0, time.Local)
+	e.marksTick(now)
+	if len(s.posts) != 0 {
+		t.Fatalf("posts = %+v", s.posts)
+	}
+	text := markLabel(1800000000000, false, now) + " by Alt Char not sent: not one of your characters in a guild where you are owner or officer on the site."
+	if hasLog(e, text) != 1 {
+		t.Fatalf("log: %+v", e.State().Log)
+	}
+	later := time.Now().Add(time.Hour)
+	if err := os.Chtimes(savedPath(wow, "A"), later, later); err != nil {
+		t.Fatal(err)
+	}
+	e.marksTick(now)
+	if hasLog(e, text) != 1 || len(s.posts) != 0 {
+		t.Fatalf("logged twice or sent: %+v", e.State().Log)
+	}
+}
+
+func TestMarksTickDropsABatchTheSiteCannotRead(t *testing.T) {
+	s := newMarksServer(t)
+	e, wow := marksEngine(t, s.URL)
+	now := time.Date(2026, 12, 24, 20, 15, 0, 0, time.Local)
+	chat := filepath.Join(wow, "Logs", "WoWChatLog.txt")
+	writeChat(t, chat, "")
+	e.marksTick(now)
+	s.status = 400
+	appendChat(t, chat, "12/24 20:14:03.000  "+chatLeader+realPullText+"\n")
+	e.marksTick(now)
+	e.marksTick(now)
+	if len(s.posts) != 1 {
+		t.Fatalf("posts = %d", len(s.posts))
+	}
+	if hasLog(e, "Dropped 1 real pull the site could not read (it answered 400).") != 1 {
+		t.Fatalf("log: %+v", e.State().Log)
+	}
+}
+
+func TestMarksTickLogsAWholeRequestFailureOnce(t *testing.T) {
+	s := newMarksServer(t)
+	e, wow := marksEngine(t, s.URL)
+	now := time.Date(2026, 12, 24, 20, 15, 0, 0, time.Local)
+	chat := filepath.Join(wow, "Logs", "WoWChatLog.txt")
+	writeChat(t, chat, "")
+	e.marksTick(now)
+	s.status = 404
+	appendChat(t, chat, "12/24 20:14:03.000  "+chatLeader+realPullText+"\n")
+	e.marksTick(now)
+	e.marksTick(now)
+	if len(s.posts) != 2 || hasLog(e, "Real pulls are waiting: the site answered 404.") != 1 {
+		t.Fatalf("posts %d, log %+v", len(s.posts), e.State().Log)
+	}
+	s.status = 200
+	e.marksTick(now)
+	if hasLog(e, "Real pull 20:14 sent.") != 1 {
+		t.Fatalf("log: %+v", e.State().Log)
+	}
+	s.status = 404
+	appendChat(t, chat, "12/24 20:14:40.000  "+chatLeader+realPullText+"\n")
+	e.marksTick(now)
+	if hasLog(e, "Real pulls are waiting: the site answered 404.") != 2 {
+		t.Fatalf("log: %+v", e.State().Log)
+	}
+}
+
+func TestMarksTickStartsOverForAnotherLink(t *testing.T) {
+	s := newMarksServer(t)
+	e, wow := marksEngine(t, s.URL)
+	now := time.Date(2026, 12, 24, 20, 15, 0, 0, time.Local)
+	chat := filepath.Join(wow, "Logs", "WoWChatLog.txt")
+	writeChat(t, chat, "")
+	e.marksTick(now)
+	s.status = 500
+	appendChat(t, chat, "12/24 20:14:03.000  "+chatLeader+realPullText+"\n")
+	e.marksTick(now)
+	if len(s.posts) != 1 {
+		t.Fatalf("posts = %d", len(s.posts))
+	}
+	s.status = 200
+	e.mu.Lock()
+	e.cfg.Token = "flc_x"
+	e.cfg.Server = s.URL + "/"
+	e.mu.Unlock()
+	e.marksTick(now)
+	if len(s.posts) != 1 {
+		t.Fatalf("the old mark went with the new link: %+v", s.posts)
+	}
+}
+
+func TestMarksTickGivesUpAfterAnHour(t *testing.T) {
+	s := newMarksServer(t)
+	e, wow := marksEngine(t, s.URL)
+	now := time.Date(2026, 12, 24, 20, 15, 0, 0, time.Local)
+	chat := filepath.Join(wow, "Logs", "WoWChatLog.txt")
+	writeChat(t, chat, "")
+	e.marksTick(now)
+	s.answer = func(markOut) markResult { return markResult{OK: false, Retry: true, Error: "later"} }
+	appendChat(t, chat, "12/24 20:14:03.000  "+chatLeader+realPullText+"\n")
+	e.marksTick(now)
+	e.marksTick(now.Add(61 * time.Minute))
+	if len(s.posts) != 2 {
+		t.Fatalf("posts = %d", len(s.posts))
+	}
+	if hasLog(e, "Real pull 20:14 given up: the site could not store it for an hour.") != 1 {
+		t.Fatalf("log: %+v", e.State().Log)
+	}
+	e.marksTick(now.Add(62 * time.Minute))
+	if len(s.posts) != 2 {
+		t.Fatalf("posts = %d", len(s.posts))
+	}
+}
+
+func TestMarksTickCancelLabel(t *testing.T) {
+	s := newMarksServer(t)
+	e, wow := marksEngine(t, s.URL)
+	now := time.Date(2026, 12, 24, 20, 15, 0, 0, time.Local)
+	chat := filepath.Join(wow, "Logs", "WoWChatLog.txt")
+	writeChat(t, chat, "")
+	e.marksTick(now)
+	s.answer = func(markOut) markResult { return markResult{OK: true, Status: "cancelled"} }
+	appendChat(t, chat, "12/24 20:14:03.000  "+chatLeader+realPullCancelText+"\n")
+	e.marksTick(now)
+	if hasLog(e, "Cancelled real pull 20:14 sent.") != 1 {
+		t.Fatalf("log: %+v", e.State().Log)
+	}
+}
+
+func TestMarkLabel(t *testing.T) {
+	now := time.Date(2026, 12, 24, 20, 30, 0, 0, time.Local)
+	at := time.Date(2026, 12, 24, 20, 14, 0, 0, time.Local).UnixMilli()
+	if got := markLabel(at, false, now); got != "Real pull 20:14" {
+		t.Errorf("same day: %q", got)
+	}
+	day := time.Date(2026, 12, 23, 20, 14, 0, 0, time.Local).UnixMilli()
+	if got := markLabel(day, false, now); got != "Real pull 23 Dec 20:14" {
+		t.Errorf("day before: %q", got)
+	}
+	if got := markLabel(at, true, now); got != "Cancelled real pull 20:14" {
+		t.Errorf("cancelled: %q", got)
 	}
 }
