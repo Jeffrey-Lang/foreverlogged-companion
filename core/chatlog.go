@@ -2,7 +2,9 @@ package core
 
 import (
 	"bytes"
+	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"regexp"
 	"strconv"
@@ -22,9 +24,15 @@ const realPullCancelText = "[ForeverLogged] Real pull cancelled."
 // chatCodes are the colour and link codes a chat line may carry ("|cffd4a94a", "|r", "|Hplayer:...|h", "|h").
 var chatCodes = regexp.MustCompile(`\|c[0-9a-fA-F]{8}|\|r|\|H[^|]*\|h|\|h`)
 
-// chatLine is a raid chat line of the log once the codes are out: "12/24 20:14:03.123  [Raid Leader] Jef Dev: text".
-// The sender may be in brackets ("[Jef Dev]"), which a player link leaves behind.
-var chatLine = regexp.MustCompile(`^(\d{1,2})/(\d{1,2}) (\d{1,2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?\s+\[(Raid|Raid Leader)\]\s+\[?([^:\]]+?)\]?: (.*)$`)
+// chatLine is a chat line of the log once the codes are out, e.g. "12/24 20:14:03.123  [Raid Leader] Jef Dev: text".
+// The date may carry a year ("12/24/2026"), the seconds more digits, and the time a zone offset ("-5", "+01:00"). The
+// channel is any bracketed name that does not start with a digit (raid and raid leader in every client language;
+// numbered custom channels are left out): the exact text decides, and only the player's own characters count. The
+// sender may be in brackets (a player link leaves them) and carry a flag ("<DND>", "<AFK>").
+var chatLine = regexp.MustCompile(`^(\d{1,2})/(\d{1,2})(?:/(\d{4}))? (\d{1,2}):(\d{2}):(\d{2})(?:\.(\d+))?(?:\s*([+-]\d{1,2})(?::?(\d{2}))?)?\s+\[([^\]\d][^\]]*)\]\s+(?:<[^>]*>)?\[?(?:<[^>]*>)?([^:\]]+?)\]?: (.*)$`)
+
+// chatReadLimit is how much of the chat log one call reads (a variable so that tests can lower it).
+var chatReadLimit int64 = 4 << 20
 
 // chatMark is a real pull (or its cancel) read from the chat log.
 type chatMark struct {
@@ -42,28 +50,51 @@ func atoi(s string) int {
 // local date and time without a year: the year is now's, or the one before when that date lies more than a day ahead
 // (a line of 31 December read on 1 January).
 func parseChatLine(line string, now time.Time) (chatMark, bool) {
-	line = strings.TrimRight(chatCodes.ReplaceAllString(line, ""), "\r\n ")
+	if !strings.Contains(line, "[ForeverLogged] Real pull") {
+		return chatMark{}, false
+	}
+	line = strings.TrimPrefix(line, "\ufeff")
+	line = strings.TrimRight(chatCodes.ReplaceAllString(line, ""), "\r\n \x00")
 	m := chatLine.FindStringSubmatch(line)
 	if m == nil {
 		return chatMark{}, false
 	}
 	var cancel bool
-	switch strings.TrimSpace(m[9]) {
+	switch strings.TrimSpace(m[12]) {
 	case realPullText:
 	case realPullCancelText:
 		cancel = true
 	default:
 		return chatMark{}, false
 	}
-	ms := 0
-	if m[6] != "" {
-		ms = atoi((m[6] + "00")[:3])
+	month, day, hour, min, sec := atoi(m[1]), atoi(m[2]), atoi(m[4]), atoi(m[5]), atoi(m[6])
+	if month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || min > 59 || sec > 59 {
+		return chatMark{}, false
 	}
-	at := time.Date(now.Year(), time.Month(atoi(m[1])), atoi(m[2]), atoi(m[3]), atoi(m[4]), atoi(m[5]), ms*int(time.Millisecond), now.Location())
-	if at.After(now.Add(24 * time.Hour)) {
+	ms := 0
+	if m[7] != "" {
+		ms = atoi((m[7] + "00")[:3])
+	}
+	loc := now.Location()
+	if m[8] != "" {
+		off := atoi(m[8][1:])*3600 + atoi(m[9])*60
+		if m[8][0] == '-' {
+			off = -off
+		}
+		loc = time.FixedZone("", off)
+	}
+	year := now.Year()
+	if m[3] != "" {
+		year = atoi(m[3])
+	}
+	at := time.Date(year, time.Month(month), day, hour, min, sec, ms*int(time.Millisecond), loc)
+	if int(at.Month()) != month || at.Day() != day {
+		return chatMark{}, false
+	}
+	if m[3] == "" && at.After(now.Add(24*time.Hour)) {
 		at = at.AddDate(-1, 0, 0)
 	}
-	return chatMark{Sender: strings.TrimSpace(m[8]), At: at, Cancel: cancel}, true
+	return chatMark{Sender: strings.TrimSpace(m[11]), At: at, Cancel: cancel}, true
 }
 
 // nameKey is a character name as a key: case and apostrophes do not matter, a hyphen counts as the space (as in the
@@ -92,13 +123,16 @@ func ownCharacter(sender string, characters []string) string {
 	}
 	for _, cand := range candidates {
 		k := nameKey(cand)
-		match, n := "", 0
+		match := ""
+		seen := map[string]bool{}
 		for _, c := range characters {
-			if strings.SplitN(nameKey(c), " ", 2)[0] == k {
-				match, n = c, n+1
+			ck := nameKey(c)
+			if strings.SplitN(ck, " ", 2)[0] == k && !seen[ck] {
+				seen[ck] = true
+				match = c
 			}
 		}
-		if n == 1 {
+		if len(seen) == 1 {
 			return match
 		}
 	}
@@ -109,17 +143,24 @@ func ownCharacter(sender string, characters []string) string {
 type chatTail struct {
 	path   string
 	offset int64
-	ready  bool // false until the first look, which starts at the end of the file
+	ready  bool      // false until the first look, which starts at the end of the file
+	since  time.Time // the time of the first look: older real pulls come through the saved marks
 }
 
 // next reads the lines added since the last call and returns the real pulls in them. The first call only notes the end
-// of the file (older real pulls come through the saved marks); a file that is not there yet is read from its start
-// once it appears. A file shorter than what was read is a new one: it is read from the start. A line still being
-// written (no newline yet) waits for the next call.
+// of the file; a file that is not there yet is read from its start once it appears. A file shorter than what was read is
+// a new one: it is read from the start. Real pulls from before the first look (a minute of slack) are dropped, so a reset
+// never resends history. A line still being written (no newline yet) waits for the next call; a stretch of chatReadLimit
+// bytes without a line end is skipped. Any error other than "not there" keeps the state.
 func (t *chatTail) next(now time.Time) []chatMark {
+	if t.since.IsZero() {
+		t.since = now
+	}
 	st, err := os.Stat(t.path)
 	if err != nil {
-		t.ready, t.offset = true, 0
+		if errors.Is(err, fs.ErrNotExist) {
+			t.ready, t.offset = true, 0
+		}
 		return nil
 	}
 	if !t.ready {
@@ -140,18 +181,21 @@ func (t *chatTail) next(now time.Time) []chatMark {
 	if _, err := f.Seek(t.offset, io.SeekStart); err != nil {
 		return nil
 	}
-	data, err := io.ReadAll(io.LimitReader(f, 4<<20))
+	data, err := io.ReadAll(io.LimitReader(f, chatReadLimit))
 	if err != nil {
 		return nil
 	}
 	end := bytes.LastIndexByte(data, '\n')
 	if end < 0 {
+		if int64(len(data)) >= chatReadLimit {
+			t.offset += int64(len(data))
+		}
 		return nil
 	}
 	t.offset += int64(end + 1)
 	var out []chatMark
 	for _, line := range strings.Split(string(data[:end]), "\n") {
-		if m, ok := parseChatLine(line, now); ok {
+		if m, ok := parseChatLine(line, now); ok && !m.At.Before(t.since.Add(-time.Minute)) {
 			out = append(out, m)
 		}
 	}
