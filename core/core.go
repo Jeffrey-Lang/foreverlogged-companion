@@ -27,7 +27,7 @@ import (
 )
 
 // Version is a variable so a test build can pretend to be an older one (-ldflags "-X ...core.Version=1.0.0").
-var Version = "1.4.0"
+var Version = "1.5.0"
 
 const DefaultServer = "https://forever-logged.jefdev.nl"
 const Interval = 30 * time.Second
@@ -510,10 +510,16 @@ type Engine struct {
 	linking chan struct{} // closed to stop the link that is waiting
 	// lootTrouble is the last problem with the loot upload as a whole, so the same one is logged once.
 	lootTrouble string
+	// Real pulls (marks.go), only touched by the goroutine Run starts: how far the chat log was read, what is still to
+	// send, the saved marks sent this session, and the time each saved variables file last changed.
+	chat      chatTail
+	markQueue []queuedMark
+	markSent  map[string]bool
+	savedSeen map[string]time.Time
 }
 
 func NewEngine(onChange func()) *Engine {
-	e := &Engine{cfg: loadConfig(), onChange: onChange, wake: make(chan struct{}, 1)}
+	e := &Engine{cfg: loadConfig(), onChange: onChange, wake: make(chan struct{}, 1), markSent: map[string]bool{}, savedSeen: map[string]time.Time{}}
 	if e.onChange == nil {
 		e.onChange = func() {}
 	}
@@ -871,8 +877,14 @@ func (e *Engine) round() {
 	e.onChange()
 }
 
-// Run keeps syncing until the program ends.
+// Run keeps syncing until the program ends, and looks for real pulls every MarksEvery.
 func (e *Engine) Run() {
+	go func() {
+		for {
+			time.Sleep(MarksEvery)
+			e.marksTick(time.Now())
+		}
+	}()
 	for {
 		e.round()
 		select {
