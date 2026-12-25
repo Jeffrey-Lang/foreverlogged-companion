@@ -27,7 +27,7 @@ import (
 )
 
 // Version is a variable so a test build can pretend to be an older one (-ldflags "-X ...core.Version=1.0.0").
-var Version = "1.5.0"
+var Version = "1.6.0"
 
 const DefaultServer = "https://forever-logged.jefdev.nl"
 const Interval = 30 * time.Second
@@ -523,6 +523,17 @@ type Engine struct {
 	// After repeated failed requests the next try waits (marksNext).
 	marksFailures int
 	marksNext     time.Time
+	// BIS places (bis.go), the same way, with their own memory of when the saved variables changed. bisRefused: the
+	// site said only its admin sets them, so nothing more is sent on this link; bisSize: how many go in one request.
+	bisFor      string
+	bisQueue    []queuedBis
+	bisSent     map[string]bool
+	bisSeen     map[string]time.Time
+	bisRefused  bool
+	bisTrouble  string
+	bisFailures int
+	bisNext     time.Time
+	bisSize     int
 }
 
 func NewEngine(onChange func()) *Engine {
@@ -889,7 +900,9 @@ func (e *Engine) Run() {
 	go func() {
 		for {
 			time.Sleep(MarksEvery)
-			e.marksTick(time.Now())
+			now := time.Now()
+			e.marksTick(now)
+			e.bisTick(now)
 		}
 	}()
 	for {

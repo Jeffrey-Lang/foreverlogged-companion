@@ -24,6 +24,7 @@ Get the latest version from the [releases page](https://github.com/Jeffrey-Lang/
 4. **Loot awards** (new in 1.4.0). Each award goes to the site once per version (`POST /api/companion/loot`). The site answers per award: taken, refused with a reason (for example when the master looter is not your character on the site), or try again later. The companion remembers refused awards in its settings file and sends an unchanged one again only a day later (some refusals are yours to fix, such as claiming the master looter on the site), and then once a day while the site refuses it; it writes the reason into the addon's data file, and the addon shows the award as "Not accepted by the site" on its Loot tab. Once the site has an award, the addon drops it from its saved variables and the companion forgets it. An award the site took that is still in the saved variables a week later goes once more, so the site confirms it again with the next sync.
 
 5. **Real pulls** (new in 1.5.0). When the raid leader marks a real pull in game (the addon's Real pull button or `/fl realpull`), the addon posts a line in raid chat and saves the mark. Every 5 seconds the companion reads what was added to the game's chat log (`Logs/WoWChatLog.txt`; the addon turns chat logging on) and sends a real pull of one of your own characters to the site at once (`POST /api/companion/marks`). The saved mark goes after `/reload` or logout too; the site takes both as the same one. On the site that boss counts its consumables from that try.
+6. **BIS places** (new in 1.6.0). When the site admin sets a BIS place in game, the addon saves it. When the saved variables change, the companion sends the new ones to the site (`POST /api/companion/bis`), once per session. Only the site admin's account may set them; for any other account the site refuses and the companion says so once in its log and stops sending them.
 
 The companion can read what your account can see of your guilds, sign your own characters up for raids, and mark real pulls for them. Nothing else.
 
@@ -37,6 +38,7 @@ The companion talks to the ForeverLogged site it is linked to (`https://forever-
 - the character report: what the addon saw on your level-60 guild characters (name, class, level and guild; the tracked consumables and items in your bags, bank and keyring and what you wear; tracked reputations and completed tracked quests; your raid lockouts);
 - new in 1.4.0, if you were the master looter of a loot council session: the awards you made (item, winner, answer or reason, time, instance and boss, the votes and who cast them unless your guild votes anonymously, the notes, and the other candidates' answers).
 - new in 1.5.0: the real pulls you mark in game (your character, the time, and whether you cancelled it), only for your characters in guilds where you are an owner or officer on the site.
+- new in 1.6.0, if you are the site admin: the BIS places you set in game (item id, name and quality, spec, place and time).
 
 The full privacy policy of the site, the addon and this app is at <https://forever-logged.jefdev.nl/privacy>.
 
