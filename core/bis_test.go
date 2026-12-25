@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -36,10 +37,12 @@ func TestReadSavedBis(t *testing.T) {
 
 type bisServer struct {
 	*httptest.Server
+	mu     sync.Mutex // a slow handler may still run when the next request comes
 	posts  [][]bisOut
 	status func(n int, entries []bisOut) int // nil: 200
 	answer func(bisOut) bisResult
-	raw    []string
+	plain  bool // a 403 without the site's JSON body (a proxy)
+	short  bool // answer 200 with one result too few
 }
 
 func newBisServer(t *testing.T) *bisServer {
@@ -54,9 +57,18 @@ func newBisServer(t *testing.T) *bisServer {
 			Entries []bisOut `json:"entries"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&in)
+		s.mu.Lock()
 		s.posts = append(s.posts, in.Entries)
+		n := len(s.posts)
+		s.mu.Unlock()
 		if s.status != nil {
-			if st := s.status(len(s.posts), in.Entries); st != 200 {
+			if st := s.status(n, in.Entries); st != 200 {
+				if st == 403 && !s.plain {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(st)
+					_, _ = w.Write([]byte(`{"error":"Only the site admin sets BIS places."}`))
+					return
+				}
 				w.WriteHeader(st)
 				return
 			}
@@ -64,6 +76,9 @@ func newBisServer(t *testing.T) *bisServer {
 		out := []bisResult{}
 		for _, b := range in.Entries {
 			out = append(out, s.answer(b))
+		}
+		if s.short {
+			out = out[:len(out)-1]
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"results": out})
@@ -196,7 +211,7 @@ func TestBisTickFinalRefusalPerLine(t *testing.T) {
 		t.Fatalf("posts = %d", len(s.posts))
 	}
 	l := logTexts(e)
-	if len(l) != 2 || l[0] != "BIS places: 1 sent." || !strings.HasSuffix(l[1], "not accepted: Unknown spec.") {
+	if len(l) != 2 || l[1] != "BIS places: 1 sent." || l[0] != "BIS places: 1 not accepted: Unknown spec." {
 		t.Fatalf("log: %v", l)
 	}
 }
@@ -285,5 +300,101 @@ func TestBisTickSendsMillisecondsAndShortNames(t *testing.T) {
 	b := s.posts[0][0]
 	if b.At != 1798000000000 || len([]rune(b.Name)) != 120 || b.Quality != nil {
 		t.Fatalf("sent %+v", b)
+	}
+}
+
+func TestBisTickLogsOncePerBatch(t *testing.T) {
+	s := newBisServer(t)
+	s.answer = func(b bisOut) bisResult {
+		if b.At/1000%2 == 0 {
+			return bisResult{Retry: true, Error: "Try later."}
+		}
+		return bisResult{Error: "Nope."}
+	}
+	e, wow := marksEngine(t, s.URL)
+	writeSaved(t, wow, "A", bisLines(60, 1000))
+	e.bisTick(bisNow)
+	if l := logTexts(e); len(l) != 2 {
+		t.Fatalf("log: %v", l)
+	}
+	e.bisTick(bisNow)
+	if l := logTexts(e); len(l) != 2 {
+		t.Fatalf("the retry is told once: %v", l)
+	}
+	e.bisTick(bisNow.Add(giveUpAfter + time.Second))
+	if l := logTexts(e); len(l) != 3 || l[0] != "BIS places: 30 given up after an hour." {
+		t.Fatalf("log: %v", l)
+	}
+}
+
+func TestBisTickOlderCountsAsSent(t *testing.T) {
+	s := newBisServer(t)
+	e, wow := marksEngine(t, s.URL) // the site's "older" answer is {ok: true}
+	writeSaved(t, wow, "A", bisLines(1, 1000))
+	e.bisTick(bisNow)
+	e.bisTick(bisNow)
+	if len(s.posts) != 1 || len(e.bisSent) != 1 {
+		t.Fatalf("posts %d sent %d", len(s.posts), len(e.bisSent))
+	}
+}
+
+func TestBisTickAPlain403BacksOff(t *testing.T) {
+	s := newBisServer(t)
+	s.plain = true
+	s.status = func(int, []bisOut) int { return 403 }
+	e, wow := marksEngine(t, s.URL)
+	writeSaved(t, wow, "A", bisLines(1, 1000))
+	e.bisTick(bisNow)
+	if e.bisRefused || len(e.bisQueue) != 1 {
+		t.Fatalf("refused %v queue %d", e.bisRefused, len(e.bisQueue))
+	}
+	if l := logTexts(e); len(l) != 1 || !strings.Contains(l[0], "answered 403") {
+		t.Fatalf("log: %v", l)
+	}
+}
+
+func TestBisTick401KeepsTheQueue(t *testing.T) {
+	s := newBisServer(t)
+	s.status = func(int, []bisOut) int { return 401 }
+	e, wow := marksEngine(t, s.URL)
+	writeSaved(t, wow, "A", bisLines(2, 1000))
+	e.bisTick(bisNow)
+	if len(e.bisQueue) != 2 || len(e.bisSent) != 0 || e.bisFailures != 0 || len(logTexts(e)) != 0 {
+		t.Fatalf("queue %d sent %d failures %d", len(e.bisQueue), len(e.bisSent), e.bisFailures)
+	}
+}
+
+func TestBisTickACountMismatchKeepsTheQueueAndCountsAFailure(t *testing.T) {
+	s := newBisServer(t)
+	s.short = true
+	e, wow := marksEngine(t, s.URL)
+	writeSaved(t, wow, "A", bisLines(2, 1000))
+	e.bisTick(bisNow)
+	if len(e.bisQueue) != 2 || len(e.bisSent) != 0 || e.bisFailures != 1 {
+		t.Fatalf("queue %d sent %d failures %d", len(e.bisQueue), len(e.bisSent), e.bisFailures)
+	}
+}
+
+func TestBisTickATimeoutHalvesAndTheSizeComesBack(t *testing.T) {
+	old := client
+	client = &http.Client{Timeout: 100 * time.Millisecond}
+	t.Cleanup(func() { client = old })
+	s := newBisServer(t)
+	s.status = func(_ int, in []bisOut) int {
+		if len(in) > 2 {
+			time.Sleep(300 * time.Millisecond)
+		}
+		return 200
+	}
+	e, wow := marksEngine(t, s.URL)
+	writeSaved(t, wow, "A", bisLines(4, 1000))
+	e.bisTick(bisNow) // 4: too slow
+	if e.bisSize != 2 || e.bisFailures != 0 || len(e.bisQueue) != 4 {
+		t.Fatalf("size %d failures %d queue %d", e.bisSize, e.bisFailures, len(e.bisQueue))
+	}
+	e.bisTick(bisNow)
+	e.bisTick(bisNow)
+	if len(e.bisQueue) != 0 || e.bisSize != maxBis {
+		t.Fatalf("queue %d size %d", len(e.bisQueue), e.bisSize)
 	}
 }

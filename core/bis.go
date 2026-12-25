@@ -3,6 +3,7 @@ package core
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"regexp"
 	"strconv"
@@ -93,11 +94,12 @@ type bisResult struct {
 }
 
 // postBis sends BIS places and returns the site's answer per place, in order, and the HTTP status (0 when the site
-// could not be reached). A 403 is no error: the status says it. Anything else but a complete 200 is an error (errUnlinked
+// could not be reached). A 403 with the site's JSON error is no error: the status says it. Anything else but a complete 200 is an error (errUnlinked
 // on 401); the caller decides from the status.
 func postBis(server, token string, entries []bisOut) ([]bisResult, int, error) {
 	var res struct {
 		Results []bisResult `json:"results"`
+		Error   string      `json:"error"`
 	}
 	status, err := call("POST", server+"/api/companion/bis", token, map[string]any{"entries": entries}, &res)
 	if err != nil {
@@ -106,8 +108,8 @@ func postBis(server, token string, entries []bisOut) ([]bisResult, int, error) {
 	switch {
 	case status == 401:
 		return nil, status, errUnlinked
-	case status == 403:
-		return nil, status, nil
+	case status == 403 && res.Error != "":
+		return nil, status, nil // the site's own answer: this account may not set BIS places (a proxy's 403 has no such body)
 	case status != 200 || len(res.Results) != len(entries):
 		return nil, status, fmt.Errorf("the site answered %d", status)
 	}
@@ -117,6 +119,7 @@ func postBis(server, token string, entries []bisOut) ([]bisResult, int, error) {
 // queuedBis is a BIS place waiting to be sent.
 type queuedBis struct {
 	out   bisOut
+	key   string
 	told  bool      // the "not sent yet" line is in the log already
 	first time.Time // when it was queued
 }
@@ -149,15 +152,6 @@ func (e *Engine) bisChanged(wow string) bool {
 	return changed
 }
 
-func (e *Engine) bisQueued(key string) bool {
-	for _, q := range e.bisQueue {
-		if q.out.key() == key {
-			return true
-		}
-	}
-	return false
-}
-
 // bisTick looks once for new BIS places in the saved variables and sends what it found. It runs on the goroutine Run
 // starts, which owns the queue and what was sent.
 func (e *Engine) bisTick(now time.Time) {
@@ -182,12 +176,17 @@ func (e *Engine) bisTick(now time.Time) {
 		return
 	}
 	if e.bisChanged(wow) {
+		queued := make(map[string]bool, len(e.bisQueue))
+		for _, q := range e.bisQueue {
+			queued[q.key] = true
+		}
 		for _, b := range readSavedBis(wow) {
 			key := b.key()
-			if e.bisSent[key] || e.bisQueued(key) {
+			if e.bisSent[key] || queued[key] {
 				continue
 			}
-			e.bisQueue = append(e.bisQueue, queuedBis{first: now, out: b})
+			queued[key] = true
+			e.bisQueue = append(e.bisQueue, queuedBis{first: now, out: b, key: key})
 		}
 	}
 	if len(e.bisQueue) == 0 || now.Before(e.bisNext) {
@@ -206,7 +205,7 @@ func (e *Engine) bisTick(now time.Time) {
 	if err == nil && status == 403 {
 		e.mu.Lock()
 		for _, q := range e.bisQueue {
-			e.bisSent[q.out.key()] = true
+			e.bisSent[q.key] = true
 		}
 		e.bisQueue = nil
 		e.bisRefused = true
@@ -221,13 +220,20 @@ func (e *Engine) bisTick(now time.Time) {
 		}
 		e.mu.Lock()
 		defer func() { e.mu.Unlock(); e.onChange() }()
+		var netErr net.Error
+		timedOut := errors.As(err, &netErr) && netErr.Timeout()
 		switch {
-		case status == 413 && n > 1:
-			e.bisSize = (n + 1) / 2 // too much at once: halve it, nothing is lost
+		case (status == 413 || timedOut) && n > 1:
+			e.bisSize = (n + 1) / 2 // too much at once (or too slow): halve it, nothing is lost
 			return
 		case status == 413 || status == 400:
+			defer func() {
+				if len(e.bisQueue) == 0 {
+					e.bisSize = maxBis
+				}
+			}()
 			for _, q := range batch {
-				e.bisSent[q.out.key()] = true
+				e.bisSent[q.key] = true
 			}
 			e.bisQueue = e.bisQueue[n:]
 			if status == 413 {
@@ -257,34 +263,54 @@ func (e *Engine) bisTick(now time.Time) {
 	e.bisNext = time.Time{}
 	e.bisQueue = e.bisQueue[n:]
 	var again []queuedBis // the site could not store these now: they go first next time
-	taken := 0
+	taken, told, gaveUp, refused := 0, 0, 0, 0
+	firstRetry, firstRefusal := "", ""
 	e.mu.Lock()
 	for i, r := range results {
 		q := batch[i]
 		if r.Retry {
 			if now.Sub(q.first) > giveUpAfter {
-				e.bisSent[q.out.key()] = true
-				e.log("warn", bisLabel(q.out)+" given up: the site could not store it for an hour.")
+				e.bisSent[q.key] = true
+				gaveUp++
 				continue
 			}
 			if !q.told {
-				e.log("warn", bisLabel(q.out)+" not sent yet: "+r.Error+" Trying again.")
+				told++
+				if firstRetry == "" {
+					firstRetry = r.Error
+				}
 				q.told = true
 			}
 			again = append(again, q)
 			continue
 		}
-		e.bisSent[q.out.key()] = true
+		e.bisSent[q.key] = true
 		if r.OK {
 			taken++
 		} else {
-			e.log("warn", bisLabel(q.out)+" not accepted: "+r.Error)
+			refused++
+			if firstRefusal == "" {
+				firstRefusal = r.Error
+			}
 		}
 	}
+	// One line per kind and batch: a long list must not push everything else out of the log.
 	if taken > 0 {
 		e.log("ok", fmt.Sprintf("BIS places: %d sent.", taken))
 	}
+	if refused > 0 {
+		e.log("warn", fmt.Sprintf("BIS places: %d not accepted: %s", refused, firstRefusal))
+	}
+	if told > 0 {
+		e.log("warn", fmt.Sprintf("BIS places: %d not sent yet: %s Trying again.", told, firstRetry))
+	}
+	if gaveUp > 0 {
+		e.log("warn", fmt.Sprintf("BIS places: %d given up after an hour.", gaveUp))
+	}
 	e.mu.Unlock()
 	e.bisQueue = append(again, e.bisQueue...)
+	if len(e.bisQueue) == 0 {
+		e.bisSize = maxBis
+	}
 	e.onChange()
 }

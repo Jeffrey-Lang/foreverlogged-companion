@@ -895,7 +895,7 @@ func (e *Engine) round() {
 	e.onChange()
 }
 
-// Run keeps syncing until the program ends, and looks for real pulls every MarksEvery.
+// Run keeps syncing until the program ends, and looks for real pulls and BIS places every MarksEvery.
 func (e *Engine) Run() {
 	go func() {
 		for {
