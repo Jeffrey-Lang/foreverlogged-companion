@@ -91,6 +91,8 @@ type bisResult struct {
 	OK    bool   `json:"ok"`
 	Error string `json:"error"`
 	Retry bool   `json:"retry"`
+	// Status is "set", "removed" or "older" (the site already had a newer change) for a taken place.
+	Status string `json:"status"`
 }
 
 // postBis sends BIS places and returns the site's answer per place, in order, and the HTTP status (0 when the site
@@ -263,7 +265,7 @@ func (e *Engine) bisTick(now time.Time) {
 	e.bisNext = time.Time{}
 	e.bisQueue = e.bisQueue[n:]
 	var again []queuedBis // the site could not store these now: they go first next time
-	taken, told, gaveUp, refused := 0, 0, 0, 0
+	taken, older, told, gaveUp, refused := 0, 0, 0, 0, 0
 	firstRetry, firstRefusal := "", ""
 	e.mu.Lock()
 	for i, r := range results {
@@ -286,7 +288,11 @@ func (e *Engine) bisTick(now time.Time) {
 		}
 		e.bisSent[q.key] = true
 		if r.OK {
-			taken++
+			if r.Status == "older" {
+				older++
+			} else {
+				taken++
+			}
 		} else {
 			refused++
 			if firstRefusal == "" {
@@ -297,6 +303,9 @@ func (e *Engine) bisTick(now time.Time) {
 	// One line per kind and batch: a long list must not push everything else out of the log.
 	if taken > 0 {
 		e.log("ok", fmt.Sprintf("BIS places: %d sent.", taken))
+	}
+	if older > 0 {
+		e.log("ok", fmt.Sprintf("BIS places: %d not changed: the site has a newer change.", older))
 	}
 	if refused > 0 {
 		e.log("warn", fmt.Sprintf("BIS places: %d not accepted: %s", refused, firstRefusal))

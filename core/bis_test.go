@@ -327,6 +327,25 @@ func TestBisTickLogsOncePerBatch(t *testing.T) {
 	}
 }
 
+func TestBisTickOlderIsLoggedSeparately(t *testing.T) {
+	s := newBisServer(t)
+	calls := 0
+	s.answer = func(bisOut) bisResult {
+		calls++
+		if calls%2 == 0 {
+			return bisResult{OK: true, Status: "older"}
+		}
+		return bisResult{OK: true, Status: "set"}
+	}
+	e, wow := marksEngine(t, s.URL)
+	writeSaved(t, wow, "A", bisLines(4, 1000))
+	e.bisTick(bisNow)
+	l := logTexts(e)
+	if len(l) != 2 || l[1] != "BIS places: 2 sent." || l[0] != "BIS places: 2 not changed: the site has a newer change." {
+		t.Fatalf("log: %v", l)
+	}
+}
+
 func TestBisTickOlderCountsAsSent(t *testing.T) {
 	s := newBisServer(t)
 	e, wow := marksEngine(t, s.URL) // the site's "older" answer is {ok: true}
