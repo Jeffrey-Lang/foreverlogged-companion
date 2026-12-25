@@ -22,7 +22,8 @@ func main() {
 	flag.Parse()
 
 	fmt.Println("ForeverLogged companion " + core.Version + " (console)")
-	shown, code := 0, ""
+	var last []core.LogLine // the log as it was when it was printed last
+	code := ""
 	var engine *core.Engine
 	var printMu sync.Mutex // the engine calls back from more than one goroutine
 	print := func() {
@@ -37,10 +38,11 @@ func main() {
 			fmt.Println("\n  Your code:  " + s.LinkCode + "\n  Approve it here: " + s.LinkURL + "\n")
 		}
 		// The log is newest first.
-		for i := len(s.Log) - shown - 1; i >= 0; i-- {
-			fmt.Println(time.Now().Format("15:04:05") + "  " + s.Log[i].Text)
+		fresh := newLines(last, s.Log)
+		for i := len(fresh) - 1; i >= 0; i-- {
+			fmt.Println(time.Now().Format("15:04:05") + "  " + fresh[i].Text)
 		}
-		shown = len(s.Log)
+		last = s.Log
 	}
 	engine = core.NewEngine(print)
 	if *server != "" {
@@ -86,4 +88,27 @@ func main() {
 		return
 	}
 	engine.Run()
+}
+
+// newLines returns the lines of log (newest first) that came after prev, the log as it was before. The log keeps only
+// its newest 40 lines, so its length says nothing once it is full: the new lines are those in front of the part of log
+// that is the start of prev.
+func newLines(prev, log []core.LogLine) []core.LogLine {
+	for k := 0; k <= len(log); k++ {
+		rest := log[k:]
+		if len(rest) > len(prev) {
+			continue
+		}
+		same := true
+		for i := range rest {
+			if rest[i] != prev[i] {
+				same = false
+				break
+			}
+		}
+		if same {
+			return log[:k]
+		}
+	}
+	return log
 }
