@@ -45,6 +45,9 @@ func (c *Companion) CancelLink() { c.engine.CancelLink() }
 func (c *Companion) Unlink()     { c.engine.Unlink() }
 func (c *Companion) SyncNow()    { c.engine.SyncNow() }
 
+// Touch tells the engine that the player clicked in the window: it checks with the site more often for a while.
+func (c *Companion) Touch() { c.engine.Touch() }
+
 // OpenLink opens the page to approve the code again.
 func (c *Companion) OpenLink() {
 	if url := c.engine.State().LinkURL; url != "" {

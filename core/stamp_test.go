@@ -2,6 +2,7 @@ package core
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -128,6 +129,7 @@ func TestCycleOnASiteWithoutStamps(t *testing.T) {
 func TestStampTick(t *testing.T) {
 	s := newFakeSite(t)
 	s.stamp = "A"
+	setClock(t, stampNow)
 	e, _ := siteEngine(t, s.URL)
 	e.round() // the first round: the stamp, then the text
 	if s.asked() != "stamp sync" || e.site.stamp != "A" || e.stamp != "A" || e.noStamps {
@@ -173,6 +175,7 @@ func TestStampTick(t *testing.T) {
 
 func TestStampTickOnASiteWithoutStamps(t *testing.T) {
 	s := newFakeSite(t) // no stamp: the route answers 404
+	setClock(t, stampNow)
 	e, _ := siteEngine(t, s.URL)
 	e.round()
 	e.stampTick(stampNow)
@@ -221,6 +224,7 @@ func stampTicks(e *Engine, first, last time.Duration) {
 func TestStampTickWaitsLongerAfterEveryFailure(t *testing.T) {
 	s := newFakeSite(t)
 	s.stamp = "A"
+	setClock(t, stampNow)
 	e, _ := siteEngine(t, s.URL)
 	e.round()
 	s.set(func() { s.status[stampPath] = 500 })
@@ -292,6 +296,7 @@ func TestStampAskHasItsOwnTimeLimit(t *testing.T) {
 func TestRoundKeepsANewerStampOfTheFastLoop(t *testing.T) {
 	s := newFakeSite(t)
 	s.stamp = "A"
+	setClock(t, stampNow)
 	e, _ := siteEngine(t, s.URL)
 	e.round() // the text, with stamp A
 	armed := true
@@ -466,6 +471,7 @@ func TestEngineForgetsTheSiteForAnotherLink(t *testing.T) {
 
 func TestStateSaysHowOftenTheCompanionChecks(t *testing.T) {
 	s := newFakeSite(t)
+	clock := setClock(t, stampNow)
 	e, _ := siteEngine(t, s.URL)
 	e.round()
 	if got := e.State().Every; got != 30 {
@@ -474,6 +480,75 @@ func TestStateSaysHowOftenTheCompanionChecks(t *testing.T) {
 	s.set(func() { s.stamp = "A" })
 	e.stampTick(stampNow)
 	if got := e.State().Every; got != 5 {
-		t.Fatalf("a site with stamps: every %d seconds, want 5", got)
+		t.Fatalf("a site with stamps, right after the start: every %d seconds, want 5", got)
+	}
+	*clock = stampNow.Add(livelyFor)
+	if got := e.State().Every; got != 60 {
+		t.Fatalf("a site with stamps, when nothing happened for a while: every %d seconds, want 60", got)
+	}
+}
+
+// The stamp is asked every five seconds only while there is a sign of the game or the player: for a quarter of an hour
+// after the start, after the game wrote its saved variables or its chat log, after Sync now or a click in the window,
+// and after a stamp that brought something new. Without a sign it is asked once a minute.
+func TestTheStampIsAskedLessOftenWhenNothingHappens(t *testing.T) {
+	s := newFakeSite(t)
+	s.stamp = "A"
+	clock := setClock(t, stampNow)
+	e, wow := siteEngine(t, s.URL)
+	chat := filepath.Join(wow, "Logs", "WoWChatLog.txt")
+	if err := os.MkdirAll(filepath.Dir(chat), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeChat(t, chat, "12/27 20:00:00.000  [Guild] Bronwyn: hello\n")
+	gameWrites(t, wow, "A", actionsFile(), stampNow.Add(-time.Hour))
+	e.round()
+	at := stampNow
+	// turns takes a turn of the fast loop every second for a while, and answers how often the stamp was asked.
+	turns := func(d time.Duration) int {
+		asks := s.hits(stampPath)
+		for end := at.Add(d); at.Before(end); {
+			at = at.Add(time.Second)
+			*clock = at
+			e.tick(at)
+			if poked(e) {
+				e.round()
+			}
+		}
+		return s.hits(stampPath) - asks
+	}
+	if n := turns(time.Minute); n != 12 || e.State().Every != 5 {
+		t.Fatalf("the first minute: %d asks, every %d", n, e.State().Every)
+	}
+	turns(livelyFor - time.Minute)
+	if n := turns(5 * time.Minute); n != 5 || e.State().Every != 60 {
+		t.Fatalf("five quiet minutes: %d asks, every %d", n, e.State().Every)
+	}
+	// quiet checks that the stamp is asked every five seconds after a sign, and lets it get quiet again.
+	quiet := func(sign string) {
+		t.Helper()
+		turns(time.Minute) // the fast loop notices the sign
+		if n := turns(time.Minute); n < 12 || e.State().Every != 5 {
+			t.Fatalf("after %s: %d asks in a minute, every %d", sign, n, e.State().Every)
+		}
+		turns(livelyFor)
+		if n := turns(2 * time.Minute); n != 2 || e.State().Every != 60 {
+			t.Fatalf("a quarter of an hour after %s: %d asks in two minutes, every %d", sign, n, e.State().Every)
+		}
+	}
+	gameWrites(t, wow, "A", actionsFile(signup("a1")), at)
+	quiet("the game wrote its saved variables")
+	appendChat(t, chat, "12/27 21:00:00.000  [Guild] Bronwyn: anyone for a dungeon?\n")
+	quiet("the game wrote its chat log")
+	e.SyncNow()
+	quiet("Sync now")
+	e.Touch()
+	quiet("a click in the window")
+	s.set(func() { s.stamp, s.text = "B", "FS1^1800000300^Tamsin\ng^ashen-vale^Ashen Vale^officer^1" })
+	quiet("a stamp that brought something new")
+	// A stamp that brought nothing new is no sign.
+	s.set(func() { s.stamp = "C" })
+	if n := turns(2 * time.Minute); n > 3 || e.State().Every != 60 {
+		t.Fatalf("after a stamp that brought nothing new: %d asks in two minutes, every %d", n, e.State().Every)
 	}
 }

@@ -1,6 +1,10 @@
 package core
 
-import "time"
+import (
+	"os"
+	"path/filepath"
+	"time"
+)
 
 // The game writes an addon's saved variables only at /reload and at logout. The fast loop looks every WatchEvery
 // whether a ForeverLogged.lua changed and asks for a round when one did, so what the player did in game is on the site
@@ -52,7 +56,9 @@ func (w *savedWatch) look(wow string, now time.Time) bool {
 	return settled
 }
 
-// watchTick is the fast loop's look at the saved variables: it asks for a round once a change has settled.
+// watchTick is the fast loop's look at the saved variables: it asks for a round once a change has settled. A change of
+// the saved variables or of the game's chat log is also a sign that the player is around (stamp.go). The chat log is
+// only looked at here (its time and size), never opened.
 func (e *Engine) watchTick(now time.Time) {
 	e.mu.Lock()
 	wow, token := e.cfg.WoW, e.cfg.Token
@@ -61,8 +67,17 @@ func (e *Engine) watchTick(now time.Time) {
 		return
 	}
 	looks := lookAt(wow)
+	var chat fileLook
+	if st, err := os.Stat(filepath.Join(wow, "Logs", "WoWChatLog.txt")); err == nil {
+		chat = fileLook{mod: st.ModTime(), size: st.Size()}
+	}
+	chatted := e.chatLooked && (!chat.mod.Equal(e.chatLook.mod) || chat.size != e.chatLook.size)
+	e.chatLooked, e.chatLook = true, chat
 	e.mu.Lock()
-	_, settled, _ := e.saved.see(looks, now)
+	_, settled, changed := e.saved.see(looks, now)
+	if changed || chatted {
+		e.signAt = now
+	}
 	e.mu.Unlock()
 	if settled {
 		e.poke()

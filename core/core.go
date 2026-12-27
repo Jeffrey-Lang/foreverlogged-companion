@@ -661,6 +661,12 @@ type Engine struct {
 	// that happened, and until when the stamp is not trusted for it.
 	stampIdle int
 	stampOff  time.Time
+	// signAt is when the game or the player last gave a sign (stamp.go), with the lock held. stampAskedAt is when the
+	// fast loop last asked the stamp, and chatLooked and chatLook how the chat log looked to it: all three are its own.
+	signAt       time.Time
+	stampAskedAt time.Time
+	chatLooked   bool
+	chatLook     fileLook
 	// saved remembers how the saved variables looked (watch.go). The fast loop and the rounds both look, with the
 	// lock held.
 	saved savedWatch
@@ -678,6 +684,7 @@ func NewEngine(onChange func()) *Engine {
 		_ = saveConfig(e.cfg)
 	}
 	e.state = State{Version: Version, Server: e.cfg.Server, Status: "starting", Guilds: []Guild{}, Log: []LogLine{}}
+	e.signAt = now() // the start is a sign that the player is around
 	e.settle()
 	return e
 }
@@ -751,9 +758,14 @@ func (e *Engine) State() State {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	s := e.state
+	// Without a stamp a round fetches the text every Interval. With one the stamp is asked: every MarksEvery while
+	// there is a sign of the game or the player, else every stampQuiet.
 	s.Every = int(Interval / time.Second)
 	if e.stamp != "" {
-		s.Every = int(MarksEvery / time.Second)
+		s.Every = int(stampQuiet / time.Second)
+		if now().Sub(e.signAt) < livelyFor {
+			s.Every = int(MarksEvery / time.Second)
+		}
 	}
 	s.Guilds = append([]Guild{}, e.state.Guilds...)
 	s.Log = append([]LogLine{}, e.state.Log...)
@@ -767,10 +779,19 @@ func (e *Engine) poke() {
 	}
 }
 
+// Touch notes a sign that the player is around, such as a click in the window: for livelyFor the site's stamp is
+// asked every few seconds again (stamp.go).
+func (e *Engine) Touch() {
+	e.mu.Lock()
+	e.signAt = now()
+	e.mu.Unlock()
+}
+
 // SyncNow runs a round right away, and has it fetch the site's text whatever the stamp says.
 func (e *Engine) SyncNow() {
 	e.mu.Lock()
 	e.fetchNext = true
+	e.signAt = now()
 	e.mu.Unlock()
 	e.poke()
 }
@@ -787,6 +808,7 @@ func (e *Engine) SetWoW(path string) bool {
 	}
 	e.cfg.WoW = dir
 	e.fetchNext = true
+	e.signAt = now()
 	_ = saveConfig(e.cfg)
 	e.settle()
 	e.log("info", "Game folder set to "+dir)
@@ -805,6 +827,7 @@ func (e *Engine) Link() {
 	}
 	stop := make(chan struct{})
 	e.linking = stop
+	e.signAt = now()
 	server := e.cfg.Server
 	e.state.Status, e.state.Message = "linking", "Asking the site for a code..."
 	e.state.LinkCode, e.state.LinkURL = "", ""
@@ -977,7 +1000,10 @@ func (e *Engine) round() {
 	// up, the next round finds them at rest by its own look.
 	p.looks = lookAt(cfg.WoW)
 	e.mu.Lock()
-	rest, _, _ := e.saved.see(p.looks, now())
+	rest, _, changed := e.saved.see(p.looks, now())
+	if changed {
+		e.signAt = now() // the game wrote: the player is around
+	}
 	e.mu.Unlock()
 	p.busy = !rest
 
@@ -1003,6 +1029,7 @@ func (e *Engine) round() {
 		if r.fetched && r.stampMoved {
 			if !r.textSame {
 				e.stampIdle = 0
+				e.signAt = now() // something happened on the site: more may follow
 			} else if e.stampIdle++; e.stampIdle >= stampIdleMax {
 				e.stampIdle, e.stampOff = 0, now().Add(stampOffFor)
 				e.stamp, e.noStamps = "", true

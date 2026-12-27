@@ -148,6 +148,9 @@ $("autostart").addEventListener("change", async (e) => {
     void refresh();
 });
 
+// A click anywhere tells the companion that somebody is looking: it then checks with the site more often for a while.
+document.addEventListener("click", () => void Companion.Touch());
+
 Events.On("state", () => void refresh());
 // "Last synced" and a missed event both stay honest with a slow tick.
 setInterval(() => void refresh(), 15000);

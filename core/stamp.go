@@ -4,8 +4,9 @@ import "time"
 
 // The stamp (1.7.0). Fetching the site's whole text every 30 seconds is slow to notice a change and costly for the
 // site. GET /api/companion/stamp answers {"stamp": "..."}: a short text that changes whenever something changes that is
-// in this account's text. The fast loop asks it every MarksEvery and asks for a round when it is not the one the text
-// was fetched with; a round fetches the text only then, and every FullEvery whatever the stamp says (cycle in core.go).
+// in this account's text. The fast loop asks it (every MarksEvery while the player is around, else every stampQuiet)
+// and asks for a round when it is not the one the text was fetched with; a round fetches the text only then, and every
+// FullEvery whatever the stamp says (cycle in core.go).
 //
 // Without a stamp the companion does what it did before 1.7.0: every round fetches the text. That is so on a site
 // that has no stamps yet (404: the stamp is asked again after stampRetry), when the ask fails (it is asked again
@@ -27,6 +28,14 @@ var stampWaits = []time.Duration{time.Minute, 2 * time.Minute, 5 * time.Minute}
 const (
 	stampIdleMax = 5
 	stampOffFor  = 10 * time.Minute
+)
+
+// The stamp is asked every MarksEvery only while there is a sign of the game or the player, and for livelyFor after
+// the last one: the start, the game writing its saved variables or its chat log, Sync now or a click in the window,
+// and a stamp that brought something new. Without a sign it is asked every stampQuiet.
+const (
+	livelyFor  = 15 * time.Minute
+	stampQuiet = 60 * time.Second
 )
 
 // stampTimeout is how long the site may take to answer its stamp: much shorter than for the other requests, because
@@ -60,12 +69,14 @@ func (e *Engine) forgetSite() {
 	e.stampIdle, e.stampOff = 0, time.Time{}
 }
 
-// stampTick asks the site's stamp once and asks for a round when it is not the one the text was fetched with. It runs
-// on the fast loop. One round is asked per change: when its fetch fails, the next round tries again by itself.
+// stampTick asks the site's stamp and asks for a round when it is not the one the text was fetched with. It runs on
+// the fast loop, every MarksEvery, and asks that often only while there is a sign of the game or the player; else
+// every stampQuiet. One round is asked per change: when its fetch fails, the next round tries again by itself.
 func (e *Engine) stampTick(now time.Time) {
 	e.mu.Lock()
 	wow, server, token := e.cfg.WoW, e.cfg.Server, e.cfg.Token
 	off := now.Before(e.stampOff)
+	lively := now.Sub(e.signAt) < livelyFor
 	e.mu.Unlock()
 	if wow == "" || token == "" || off {
 		return
@@ -73,11 +84,12 @@ func (e *Engine) stampTick(now time.Time) {
 	link := server + "|" + token
 	if link != e.stampFor {
 		// Another link: start over.
-		e.stampFor, e.stampNext, e.stampFailures, e.stampPoked = link, time.Time{}, 0, ""
+		e.stampFor, e.stampNext, e.stampFailures, e.stampPoked, e.stampAskedAt = link, time.Time{}, 0, "", time.Time{}
 	}
-	if now.Before(e.stampNext) {
+	if now.Before(e.stampNext) || (!lively && now.Sub(e.stampAskedAt) < stampQuiet) {
 		return
 	}
+	e.stampAskedAt = now
 	stamp, status := getStamp(server, token)
 	switch {
 	case status == 404:

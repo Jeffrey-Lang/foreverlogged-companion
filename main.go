@@ -33,14 +33,18 @@ func main() {
 
 	var app *application.App
 	var window *application.WebviewWindow
+	var engine *core.Engine
 	show := func() {
 		if window != nil {
 			window.Show()
 			window.Focus()
 		}
+		if engine != nil {
+			engine.Touch() // the player is looking: check with the site more often for a while
+		}
 	}
 
-	engine := core.NewEngine(func() {
+	engine = core.NewEngine(func() {
 		if app != nil {
 			app.Event.Emit("state")
 		}
