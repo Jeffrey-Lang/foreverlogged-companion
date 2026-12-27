@@ -469,10 +469,10 @@ func sendSaved(c *Config, s saved, r *result) error {
 	for _, id := range c.Acked {
 		acked[id] = true
 	}
-	saved := map[string]bool{} // the ids the addon still has, in its outbox or in its actions
+	have := map[string]bool{} // the ids the addon still has, in its outbox or in its actions
 	var send []entry
 	for _, e := range readOutbox(s) {
-		saved[e.ID] = true
+		have[e.ID] = true
 		if !acked[e.ID] {
 			send = append(send, e)
 		}
@@ -497,7 +497,7 @@ func sendSaved(c *Config, s saved, r *result) error {
 		}
 		for _, x := range res.Results {
 			c.Acked = append(c.Acked, x.ID)
-			saved[x.ID] = true
+			have[x.ID] = true
 			if x.OK {
 				r.sent++
 			} else {
@@ -510,13 +510,13 @@ func sendSaved(c *Config, s saved, r *result) error {
 	actions, unread := readActions(s)
 	var todo []action
 	for _, a := range actions {
-		saved[a.ID] = true
+		have[a.ID] = true
 		if !acked[a.ID] {
 			todo = append(todo, a)
 		}
 	}
 	for _, id := range unread {
-		saved[id] = true
+		have[id] = true
 	}
 	acted, actionNotes, trouble, err := sendActions(c, todo)
 	if err != nil {
@@ -528,7 +528,7 @@ func sendSaved(c *Config, s saved, r *result) error {
 	// Forget acks and errors once the addon has dropped the entry from its outbox or its actions.
 	var keep []string
 	for _, id := range c.Acked {
-		if saved[id] {
+		if have[id] {
 			keep = append(keep, id)
 		} else {
 			delete(c.Errors, id)
@@ -536,7 +536,7 @@ func sendSaved(c *Config, s saved, r *result) error {
 	}
 	c.Acked = keep
 	for id := range c.ActionMissed {
-		if !saved[id] {
+		if !have[id] {
 			delete(c.ActionMissed, id)
 		}
 	}
@@ -669,7 +669,8 @@ type Engine struct {
 	// actionsTrouble is the last problem with the actions request as a whole (actions.go), so the same one is logged
 	// once.
 	actionsTrouble string
-	// unreadRounds is how many rounds in a row could not read a saved variables file: when it lasts, the player hears it.
+	// unreadRounds is how many rounds in a row could not read a saved variables file: when it lasts, the player hears
+	// it.
 	unreadRounds int
 	// What the site said last (stamp.go), read and written with the lock held: its text with the stamp it was fetched
 	// with (site), its stamp as it answered last ("" when it gave none; stamp), that the last ask gave none
