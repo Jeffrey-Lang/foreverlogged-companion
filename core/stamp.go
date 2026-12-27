@@ -121,6 +121,7 @@ func (e *Engine) stampTick(now time.Time) {
 		}
 	}
 	e.mu.Unlock()
+	e.onChange() // "Last synced" moved on, or the stamp went away
 	if wake {
 		e.poke()
 	}

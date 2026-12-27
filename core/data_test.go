@@ -3,6 +3,7 @@ package core
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 // Addon 3.0 saves its actions only when the data file names a companion that reads them.
@@ -22,5 +23,28 @@ func TestDataFileNamesTheCompanion(t *testing.T) {
 	Version = "9.8.7-test\"\n os.exit()"
 	if file := dataFile("FS1^1^x", Config{}); !strings.Contains(file, "\nForeverLoggedCompanion = \"9.8.7-testos.exit\"\n") {
 		t.Fatalf("dataFile = %q", file)
+	}
+}
+
+// The same thing happening again gives the newest line of the activity list a new time, instead of filling the list
+// with one sentence.
+func TestTheSameThingAgainRefreshesTheNewestLogLine(t *testing.T) {
+	clock := setClock(t, stampNow)
+	gameFolder(t)
+	e := NewEngine(nil)
+	updated := "Updated the addon. Type /reload in game to see it."
+	e.Note("info", updated)
+	*clock = stampNow.Add(5 * time.Second)
+	e.Note("info", updated)
+	log := e.State().Log
+	if len(log) != 1 || log[0].Text != updated || log[0].At != stampNow.Add(5*time.Second).Format(time.RFC3339) {
+		t.Fatalf("the same line twice: %+v", log)
+	}
+	// Only the newest line: with something else in between it is a line of its own again, and so is another kind.
+	e.Note("ok", "Sent 1 signup to the site.")
+	e.Note("info", updated)
+	e.Note("warn", updated)
+	if log := e.State().Log; len(log) != 4 || log[0].Kind != "warn" || log[1].Kind != "info" || log[3].Text != updated {
+		t.Fatalf("after other lines: %+v", log)
 	}
 }

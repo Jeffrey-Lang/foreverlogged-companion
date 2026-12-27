@@ -488,6 +488,25 @@ func TestStateSaysHowOftenTheCompanionChecks(t *testing.T) {
 	}
 }
 
+// After every ask of the stamp the face is told, so "Last synced" in the window does not lag behind.
+func TestStampTickTellsTheFace(t *testing.T) {
+	s := newFakeSite(t)
+	s.stamp = "A"
+	setClock(t, stampNow)
+	wow := gameFolder(t)
+	if err := saveConfig(Config{Server: s.URL, Token: "flc_x", WoW: wow}); err != nil {
+		t.Fatal(err)
+	}
+	told := 0
+	e := NewEngine(func() { told++ })
+	e.round()
+	before := told
+	e.stampTick(stampNow.Add(5 * time.Second))
+	if told != before+1 || e.State().LastSync != stampNow.Add(5*time.Second).Format(time.RFC3339) {
+		t.Fatalf("told %d times, last synced %q", told-before, e.State().LastSync)
+	}
+}
+
 // The stamp is asked every five seconds only while there is a sign of the game or the player: for a quarter of an hour
 // after the start, after the game wrote its saved variables or its chat log, after Sync now or a click in the window,
 // and after a stamp that brought something new. Without a sign it is asked once a minute.

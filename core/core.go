@@ -748,7 +748,13 @@ func (e *Engine) settle() {
 }
 
 func (e *Engine) log(kind, text string) {
-	e.state.Log = append([]LogLine{{At: time.Now().Format(time.RFC3339), Kind: kind, Text: text}}, e.state.Log...)
+	at := now().Format(time.RFC3339)
+	// The same thing again: the newest line gets the new time, or one sentence would fill the list.
+	if len(e.state.Log) > 0 && e.state.Log[0].Kind == kind && e.state.Log[0].Text == text {
+		e.state.Log[0].At = at
+		return
+	}
+	e.state.Log = append([]LogLine{{At: at, Kind: kind, Text: text}}, e.state.Log...)
 	if len(e.state.Log) > 40 {
 		e.state.Log = e.state.Log[:40]
 	}

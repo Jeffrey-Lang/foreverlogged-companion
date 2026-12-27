@@ -91,24 +91,32 @@ func main() {
 }
 
 // newLines returns the lines of log (newest first) that came after prev, the log as it was before. The log keeps only
-// its newest 40 lines, so its length says nothing once it is full: the new lines are those in front of the part of log
-// that is the start of prev.
+// its newest 40 lines, so its length says nothing once it is full: the new lines are those in front of the line that
+// was the newest of prev, with the older ones below it as they were. That line itself may have a new time: the same
+// thing happened again, and it counts as new once more.
 func newLines(prev, log []core.LogLine) []core.LogLine {
-	for k := 0; k <= len(log); k++ {
-		rest := log[k:]
-		if len(rest) > len(prev) {
+	if len(prev) == 0 {
+		return log
+	}
+	for k := range log {
+		rest := log[k+1:]
+		if log[k].Kind != prev[0].Kind || log[k].Text != prev[0].Text || len(rest) > len(prev)-1 {
 			continue
 		}
 		same := true
 		for i := range rest {
-			if rest[i] != prev[i] {
+			if rest[i] != prev[i+1] {
 				same = false
 				break
 			}
 		}
-		if same {
-			return log[:k]
+		if !same {
+			continue
 		}
+		if log[k].At != prev[0].At {
+			return log[:k+1]
+		}
+		return log[:k]
 	}
 	return log
 }
