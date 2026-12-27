@@ -142,9 +142,40 @@ func saveConfig(c Config) error {
 		return nil
 	}
 	_ = os.MkdirAll(filepath.Dir(p), 0o700)
-	// The token is a login: readable by this user only. It is written next to the file and moved over it, so whoever
-	// stops the companion halfway keeps the settings, and with them the link to the account.
-	return writeFileMode(p, string(b), 0o600)
+	// The settings are written next to the file and moved over it, so whoever stops the companion halfway keeps the
+	// settings, and with them the link to the account. A round saves without the engine's lock while the window may
+	// save too, so every save writes a file of its own. The token is a login: os.CreateTemp makes the file readable
+	// by this user only, and a file that could not be moved into place is not left behind.
+	f, err := os.CreateTemp(filepath.Dir(p), filepath.Base(p)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	_, err = f.Write(b)
+	if closed := f.Close(); err == nil {
+		err = closed
+	}
+	if err == nil {
+		err = moveOver(tmp, p)
+	}
+	if err != nil {
+		_ = os.Remove(tmp)
+	}
+	return err
+}
+
+// sweepConfig removes what a save that was stopped halfway left next to the settings: such a file holds the token. A
+// file of the last minute may be a save that is under way, in another companion on this computer.
+func sweepConfig() {
+	p := ConfigPath()
+	entries, _ := os.ReadDir(filepath.Dir(p))
+	for _, e := range entries {
+		if name := e.Name(); strings.HasPrefix(name, filepath.Base(p)+".") && strings.HasSuffix(name, ".tmp") {
+			if info, err := e.Info(); err == nil && time.Since(info.ModTime()) > time.Minute {
+				_ = os.Remove(filepath.Join(filepath.Dir(p), name))
+			}
+		}
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -409,16 +440,20 @@ func withChecked(file string, checked time.Time) string {
 var rename = os.Rename
 var writePause = 500 * time.Millisecond
 
-func writeFile(path, content string) error { return writeFileMode(path, content, 0o644) }
-
-// writeFileMode writes content next to path and moves it over path, so that path never holds half a file. On Windows
-// the move fails while another program has path open, and the game has the addon's data file open right after a
-// /reload: the move is tried three times.
-func writeFileMode(path, content string, mode os.FileMode) error {
+// writeFile writes content next to path and moves it over path, so that path never holds half a file. It is for the
+// addon's data file, which only the round writes: the file next to it has one name, so nothing piles up in the addon's
+// folder when the companion is stopped halfway.
+func writeFile(path, content string) error {
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(content), mode); err != nil {
+	if err := os.WriteFile(tmp, []byte(content), 0o644); err != nil {
 		return err
 	}
+	return moveOver(tmp, path)
+}
+
+// moveOver moves the file tmp over path. On Windows that fails while another program has path open, and the game has
+// the addon's data file open right after a /reload: the move is tried three times.
+func moveOver(tmp, path string) error {
 	var err error
 	for try := 0; try < 3; try++ {
 		if try > 0 {
@@ -783,6 +818,7 @@ type Engine struct {
 }
 
 func NewEngine(onChange func()) *Engine {
+	sweepConfig()
 	e := &Engine{cfg: loadConfig(), onChange: onChange, wake: make(chan struct{}, 1), stop: make(chan struct{}), markSent: map[string]bool{}, savedSeen: map[string]time.Time{}}
 	if e.onChange == nil {
 		e.onChange = func() {}

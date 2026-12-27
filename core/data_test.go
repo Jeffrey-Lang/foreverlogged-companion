@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -129,10 +130,11 @@ func TestSaveConfigWritesOnlyWhatChangedAndNeverHalf(t *testing.T) {
 	if st.ModTime().Equal(old) || loadConfig().Token != "flc_y" || (runtime.GOOS != "windows" && st.Mode().Perm() != 0o600) {
 		t.Fatalf("changed settings: token %q, mode %v", loadConfig().Token, st.Mode().Perm())
 	}
-	if _, err := os.Stat(path + ".tmp"); err == nil {
-		t.Fatal("a file was left next to the settings")
+	if got := filesIn(t, filepath.Dir(path)); got != "companion.json" {
+		t.Fatalf("next to the settings: %s", got)
 	}
-	// When the new file cannot be moved over the old one, the old one stays whole: the token is not lost.
+	// When the new file cannot be moved over the old one, the old one stays whole: the token is not lost. And the new
+	// one is not left behind: it holds a token too.
 	defer func(old func(string, string) error, pause time.Duration) { rename, writePause = old, pause }(rename, writePause)
 	rename, writePause = func(string, string) error { return errors.New("in use") }, time.Millisecond
 	c.Token = "flc_z"
@@ -141,6 +143,99 @@ func TestSaveConfigWritesOnlyWhatChangedAndNeverHalf(t *testing.T) {
 	}
 	if got := loadConfig(); got.Token != "flc_y" {
 		t.Fatalf("after a failed save the settings hold token %q, want the old one", got.Token)
+	}
+	if got := filesIn(t, filepath.Dir(path)); got != "companion.json" {
+		t.Fatalf("next to the settings after a failed save: %s", got)
+	}
+}
+
+// filesIn lists the names of what is in a folder, with spaces between them.
+func filesIn(t *testing.T, dir string) string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return strings.Join(names, " ")
+}
+
+// A round saves the settings without the engine's lock, and the window may save at the same moment. Each save writes
+// a file of its own next to the settings: with one shared name, one save would move the other's half-written file into
+// place, or find its own gone.
+func TestSaveConfigFromTwoSidesAtOnce(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ForeverLogged", "companion.json")
+	t.Setenv("FOREVERLOGGED_CONFIG", path)
+	if err := saveConfig(Config{Token: "flc_start", Errors: map[string]string{}}); err != nil {
+		t.Fatal(err)
+	}
+	defer func(old func(string, string) error, pause time.Duration) { rename, writePause = old, pause }(rename, writePause)
+	writePause = time.Millisecond
+	var mu sync.Mutex
+	var from []string
+	held, release := make(chan struct{}), make(chan struct{})
+	rename = func(a, b string) error {
+		mu.Lock()
+		from = append(from, a)
+		first := len(from) == 1
+		mu.Unlock()
+		if first {
+			close(held) // the round's save is about to move its file into place...
+			<-release   // ...and the window saves meanwhile
+		}
+		return os.Rename(a, b)
+	}
+	round := make(chan error, 1)
+	go func() { round <- saveConfig(Config{Token: "flc_round", Errors: map[string]string{}}) }()
+	<-held
+	if err := saveConfig(Config{Token: "flc_window", Errors: map[string]string{}}); err != nil {
+		t.Fatalf("the save that came in between: %v", err)
+	}
+	if got := loadConfig(); got.Token != "flc_window" {
+		t.Fatalf("after the save in between the settings hold token %q", got.Token)
+	}
+	close(release)
+	if err := <-round; err != nil {
+		t.Fatalf("the save that was under way: %v", err)
+	}
+	if len(from) != 2 || from[0] == from[1] {
+		t.Fatalf("both saves wrote the same file next to the settings: %q", from)
+	}
+	if got := loadConfig(); got.Token != "flc_round" {
+		t.Fatalf("the settings hold token %q, want those of the save that landed last", got.Token)
+	}
+	if got := filesIn(t, filepath.Dir(path)); got != "companion.json" {
+		t.Fatalf("next to the settings: %s", got)
+	}
+}
+
+// A companion that is stopped between writing the new settings and moving them into place leaves that file behind,
+// and it holds the token. The next start removes it. A file of the last minute may be a save that is under way (the
+// console program next to the window), and anything else in the folder is not the companion's to touch.
+func TestStartRemovesWhatAStoppedSaveLeftBehind(t *testing.T) {
+	gameFolder(t)
+	dir := filepath.Dir(ConfigPath())
+	write := func(name string, age time.Duration) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(`{"token":"flc_old"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		at := time.Now().Add(-age)
+		if err := os.Chtimes(filepath.Join(dir, name), at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("companion.json.4071.tmp", time.Hour)
+	write("companion.json.tmp", time.Hour) // as an earlier build of 1.7.0 named it
+	write("companion.json.5182.tmp", time.Second)
+	write("companion.json.bak", time.Hour)
+	write("other.tmp", time.Hour)
+	NewEngine(nil)
+	if got, want := filesIn(t, dir), "companion.json companion.json.5182.tmp companion.json.bak other.tmp"; got != want {
+		t.Fatalf("after the start the folder holds: %s\nwant: %s", got, want)
 	}
 }
 
