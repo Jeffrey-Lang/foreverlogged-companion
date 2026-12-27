@@ -93,7 +93,8 @@ type State struct {
 	LastSync string    `json:"lastSync"`
 	Guilds   []Guild   `json:"guilds"`
 	Log      []LogLine `json:"log"`
-	// Every is how many seconds lie between two checks with the site: 5 when it answers its stamp, 30 when it has none.
+	// Every is how many seconds lie between two checks with the site: 5 while the game runs or the player is around,
+	// 60 when nothing shows that, and 30 on a site without a stamp.
 	Every int `json:"every"`
 }
 
@@ -708,6 +709,10 @@ type Engine struct {
 	stampAskedAt time.Time
 	chatLooked   bool
 	chatLook     fileLook
+	// Whether the game runs (game.go): gameAt is when the fast loop last looked, its own; gameRuns is what it found,
+	// with the lock held, and false also when it could not tell.
+	gameAt   time.Time
+	gameRuns bool
 	// saved remembers how the saved variables looked (watch.go). The fast loop and the rounds both look, with the
 	// lock held.
 	saved savedWatch
@@ -806,11 +811,11 @@ func (e *Engine) State() State {
 	defer e.mu.Unlock()
 	s := e.state
 	// Without a stamp a round fetches the text every Interval. With one the stamp is asked: every MarksEvery while
-	// there is a sign of the game or the player, else every stampQuiet.
+	// the game runs or there is a sign of the player, else every stampQuiet.
 	s.Every = int(Interval / time.Second)
 	if e.stamp != "" {
 		s.Every = int(stampQuiet / time.Second)
-		if now().Sub(e.signAt) < livelyFor {
+		if e.gameRuns || now().Sub(e.signAt) < livelyFor {
 			s.Every = int(MarksEvery / time.Second)
 		}
 	}

@@ -4,7 +4,7 @@ import "time"
 
 // The stamp (1.7.0). Fetching the site's whole text every 30 seconds is slow to notice a change and costly for the
 // site. GET /api/companion/stamp answers {"stamp": "..."}: a short text that changes whenever something changes that is
-// in this account's text. The fast loop asks it (every MarksEvery while the player is around, else every stampQuiet)
+// in this account's text. The fast loop asks it (every MarksEvery while the player plays or is around, else every stampQuiet)
 // and asks for a round when it is not the one the text was fetched with; a round fetches the text only then, and every
 // FullEvery whatever the stamp says (cycle in core.go).
 //
@@ -33,10 +33,10 @@ const (
 	stampOffFor     = 10 * time.Minute
 )
 
-// The stamp is asked every MarksEvery only while there is a sign of the game or the player, and for livelyFor after
-// the last one: the start, the game writing its saved variables or its chat log, and Sync now or a click in the
-// window. Without a sign it is asked every stampQuiet. A change on the site is no sign: it says nothing about this
-// player, and the prices are refreshed every hour for everybody.
+// The stamp is asked every MarksEvery only while the game runs (game.go) or there is a sign of the game or the
+// player, and for livelyFor after the last sign: the start, the game writing its saved variables or its chat log, and
+// Sync now or a click in the window. Otherwise it is asked every stampQuiet. A change on the site is no sign: it says
+// nothing about this player, and the prices are refreshed every hour for everybody.
 const (
 	livelyFor  = 15 * time.Minute
 	stampQuiet = 60 * time.Second
@@ -74,13 +74,14 @@ func (e *Engine) forgetSite() {
 }
 
 // stampTick asks the site's stamp and asks for a round when it is not the one the text was fetched with. It runs on
-// the fast loop, every MarksEvery, and asks that often only while there is a sign of the game or the player; else
-// every stampQuiet. One round is asked per change: when its fetch fails, the next round tries again by itself.
+// the fast loop, every MarksEvery, and asks that often only while the game runs or there is a sign of the game or the
+// player; else every stampQuiet. One round is asked per change: when its fetch fails, the next round tries again by
+// itself.
 func (e *Engine) stampTick(now time.Time) {
 	e.mu.Lock()
 	wow, server, token := e.cfg.WoW, e.cfg.Server, e.cfg.Token
 	off := now.Before(e.stampOff)
-	lively := now.Sub(e.signAt) < livelyFor
+	lively := e.gameRuns || now.Sub(e.signAt) < livelyFor
 	e.mu.Unlock()
 	if wow == "" || token == "" || off {
 		return

@@ -85,13 +85,15 @@ func (e *Engine) watchTick(now time.Time) {
 }
 
 // tick is one turn of the fast loop: a look at the saved variables every time, and every MarksEvery the real pulls,
-// the BIS places and the site's stamp. What these remember is only touched on the goroutine that calls tick.
+// the BIS places and the site's stamp, after a look (every gameEvery) whether the game runs. What these remember is
+// only touched on the goroutine that calls tick.
 func (e *Engine) tick(now time.Time) {
 	e.watchTick(now)
 	if now.Sub(e.slowAt) < MarksEvery {
 		return
 	}
 	e.slowAt = now
+	e.gameTick(now)
 	e.marksTick(now)
 	e.bisTick(now)
 	e.stampTick(now)
