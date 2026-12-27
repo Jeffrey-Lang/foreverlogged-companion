@@ -56,9 +56,10 @@ type Config struct {
 	// an award once the addon dropped it from its outbox (loot.go).
 	LootSent    map[string]LootTaken   `json:"lootSent,omitempty"`
 	LootRefused map[string]LootRefusal `json:"lootRefused,omitempty"`
-	// ActionMissed counts, per action, the requests the site answered without an outcome for it. After actionGiveUp
-	// of them the companion answers the action itself (actions.go). It forgets an action once the addon dropped it.
-	ActionMissed map[string]int `json:"actionMissed,omitempty"`
+	// ActionMissed holds, per action, when the site first answered a request without an outcome for it (in seconds
+	// since 1970). When that is still so actionGiveUp later, the companion answers the action itself (actions.go). It
+	// forgets an action once the site gave its outcome or the addon dropped it.
+	ActionMissed map[string]int64 `json:"actionMissedAt,omitempty"`
 }
 
 // Guild is one guild of the linked account, as the dashboard shows it.
@@ -1020,7 +1021,7 @@ func (e *Engine) round() {
 	for k, v := range e.cfg.LootRefused {
 		cfg.LootRefused[k] = v
 	}
-	cfg.ActionMissed = map[string]int{}
+	cfg.ActionMissed = map[string]int64{}
 	for k, v := range e.cfg.ActionMissed {
 		cfg.ActionMissed[k] = v
 	}

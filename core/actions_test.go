@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestReadActions(t *testing.T) {
@@ -96,6 +97,7 @@ func TestSendActions(t *testing.T) {
 }
 
 func TestSendActionsTrouble(t *testing.T) {
+	setClock(t, stampNow)
 	todo := []action{{ID: "a1", Kind: "signup", At: 1798300000, Fields: []string{}}}
 	s := newFakeSite(t)
 	c := Config{Server: s.URL, Token: "flc_x"}
@@ -122,7 +124,7 @@ func TestSendActionsTrouble(t *testing.T) {
 	}
 	// An answer of the site without an outcome for this id is no trouble with the request: the action goes again.
 	s.set(func() { s.raw[actionsPath] = `{"results":[{"id":"zz","ok":true},{"id":"a\"1","ok":true}]}` })
-	if _, notes, trouble, _ := sendActions(&c, todo); trouble != "" || notes != nil || len(c.Acked) != 0 || c.ActionMissed["a1"] != 1 {
+	if _, notes, trouble, _ := sendActions(&c, todo); trouble != "" || notes != nil || len(c.Acked) != 0 || c.ActionMissed["a1"] != stampNow.Unix() {
 		t.Fatalf("answers for other ids: %q, %q, acked %v, missed %v", trouble, notes, c.Acked, c.ActionMissed)
 	}
 	// One answer per id counts, and a refusal without a reason still gets one.
@@ -149,43 +151,63 @@ func TestSendActionsTrouble(t *testing.T) {
 	}
 }
 
-// The site answers the other actions of a request and never this one (it will not take its id, say). After three
-// requests like that the companion answers it itself, or it would go for ever.
-func TestSendActionsGivesUpOnAnActionTheSiteNeverAnswers(t *testing.T) {
+// The site answers the other actions of a request and never this one (it will not take its id, say). The action goes
+// again with every request, and the companion remembers when it first got no outcome: an hour later it answers the
+// action itself, or it would go for ever. How many requests that takes does not count: a site that answers wrong for a
+// moment must not cost every player what they did in game.
+func TestSendActionsGivesUpOnAnActionTheSiteNeverAnswersAfterAnHour(t *testing.T) {
 	s := newFakeSite(t)
 	s.silent["a2"] = true
+	clock := setClock(t, stampNow)
 	c := Config{Server: s.URL, Token: "flc_x"}
 	a1 := action{ID: "a1", Kind: "signup", At: 1798300000, Fields: []string{}}
 	a2 := action{ID: "a2", Kind: "event.create", At: 1798300060, Fields: []string{}}
 	if done, notes, trouble, err := sendActions(&c, []action{a1, a2}); done != 1 || notes != nil || trouble != "" || err != nil {
 		t.Fatalf("first request: %d, %q, %q, %v", done, notes, trouble, err)
 	}
-	if fmt.Sprint(c.Acked) != "[a1]" || c.ActionMissed["a2"] != 1 {
+	if fmt.Sprint(c.Acked) != "[a1]" || c.ActionMissed["a2"] != stampNow.Unix() {
 		t.Fatalf("after one request: acked %v, missed %v", c.Acked, c.ActionMissed)
 	}
-	// A request that fails as a whole says nothing about the action.
+	// Twenty requests within seconds: not one of them is a reason to give up.
+	for i := 1; i <= 20; i++ {
+		*clock = stampNow.Add(time.Duration(i) * time.Second)
+		if _, notes, _, _ := sendActions(&c, []action{a2}); notes != nil {
+			t.Fatalf("request %d, %d seconds after the first: %q", i+1, i, notes)
+		}
+	}
+	// A request that fails as a whole says nothing about the action, and the first time stays the first.
 	s.set(func() { s.status[actionsPath] = 503 })
-	if _, _, trouble, _ := sendActions(&c, []action{a2}); trouble == "" || c.ActionMissed["a2"] != 1 {
+	*clock = stampNow.Add(30 * time.Minute)
+	if _, _, trouble, _ := sendActions(&c, []action{a2}); trouble == "" || c.ActionMissed["a2"] != stampNow.Unix() {
 		t.Fatalf("a failed request: %q, missed %v", trouble, c.ActionMissed)
 	}
 	s.set(func() { delete(s.status, actionsPath) })
-	if _, notes, _, _ := sendActions(&c, []action{a2}); notes != nil || c.ActionMissed["a2"] != 2 || len(c.Acked) != 1 {
-		t.Fatalf("after two: notes %q, acked %v, missed %v", notes, c.Acked, c.ActionMissed)
+	*clock = stampNow.Add(actionGiveUp - time.Second)
+	if _, notes, _, _ := sendActions(&c, []action{a2}); notes != nil || len(c.Acked) != 1 || c.ActionMissed["a2"] != stampNow.Unix() {
+		t.Fatalf("just within the hour: notes %q, acked %v, missed %v", notes, c.Acked, c.ActionMissed)
 	}
+	*clock = stampNow.Add(actionGiveUp)
 	done, notes, trouble, err := sendActions(&c, []action{a2})
 	said := "A planned raid was not saved: The site gave no answer for this change. Try it again."
 	if done != 0 || trouble != "" || err != nil || len(notes) != 1 || notes[0] != said {
-		t.Fatalf("after three: %d, %q, %q, %v", done, notes, trouble, err)
+		t.Fatalf("an hour later: %d, %q, %q, %v", done, notes, trouble, err)
 	}
 	if fmt.Sprint(c.Acked) != "[a1 a2]" || c.Errors["a2"] != unansweredAction || len(c.ActionMissed) != 0 {
-		t.Fatalf("after three: acked %v, errors %v, missed %v", c.Acked, c.Errors, c.ActionMissed)
+		t.Fatalf("an hour later: acked %v, errors %v, missed %v", c.Acked, c.Errors, c.ActionMissed)
 	}
-	// An outcome after all clears the count.
+	// An outcome after all ends it: a later miss starts its own hour.
 	c = Config{Server: s.URL, Token: "flc_x"}
+	*clock = stampNow
 	_, _, _, _ = sendActions(&c, []action{a2})
 	s.set(func() { delete(s.silent, "a2") })
 	if done, _, _, _ := sendActions(&c, []action{a2}); done != 1 || len(c.ActionMissed) != 0 {
 		t.Fatalf("an outcome after a miss: %d, missed %v", done, c.ActionMissed)
+	}
+	// A time from a clock that was ahead is not trusted: the hour starts now.
+	c = Config{Server: s.URL, Token: "flc_x", ActionMissed: map[string]int64{"a2": stampNow.Add(48 * time.Hour).Unix()}}
+	s.set(func() { s.silent["a2"] = true })
+	if _, notes, _, _ := sendActions(&c, []action{a2}); notes != nil || c.ActionMissed["a2"] != stampNow.Unix() {
+		t.Fatalf("a first time in the future: notes %q, missed %v", notes, c.ActionMissed)
 	}
 }
 
@@ -209,18 +231,48 @@ func TestSendActionsHalvesARequestThatIsTooBig(t *testing.T) {
 	if fmt.Sprint(sizes) != "[50 25]" {
 		t.Fatalf("requests of %v actions, want [50 25]", sizes)
 	}
-	// One action that is too big on its own would stand in the way of the others for ever: the companion answers it.
+	// A 413 for one action alone says nothing about that action (it is at most 4000 bytes): something between the
+	// companion and the site turns everything down. Nothing is answered: the actions wait, as after a 503.
 	c = Config{Server: s.URL, Token: "flc_x"}
+	before := s.hits(actionsPath)
 	done, notes, trouble, err = sendActions(&c, many[29:32])
-	said := "An account change was not saved: The site could not take this change: it is too big."
-	if done != 0 || trouble != "" || err != nil || len(notes) != 1 || notes[0] != said {
+	if done != 0 || notes != nil || err != nil || trouble != "Changes made in game are waiting: the site answered 413." {
 		t.Fatalf("too big on its own: %d, %q, %q, %v", done, notes, trouble, err)
 	}
-	if fmt.Sprint(c.Acked) != "[b030]" || c.Errors["b030"] != tooBigAction {
+	if len(c.Acked) != 0 || len(c.Errors) != 0 {
 		t.Fatalf("too big on its own: acked %v, errors %v", c.Acked, c.Errors)
 	}
-	if done, _, _, _ := sendActions(&c, many[30:32]); done != 2 {
-		t.Fatalf("the others after it: %d", done)
+	sizes = nil
+	for i := before; i < s.hits(actionsPath); i++ {
+		sizes = append(sizes, len(idsIn(s.body(actionsPath, i))))
+	}
+	if fmt.Sprint(sizes) != "[3 2 1]" {
+		t.Fatalf("requests of %v actions, want [3 2 1]", sizes)
+	}
+}
+
+// Something in front of the site answers 413 to every request, also to one with a single action. No action is to
+// blame: they all wait, the player reads it once, and they go when the site takes them again.
+func TestRoundWaitsWhenEveryRequestIsTooBig(t *testing.T) {
+	s := newFakeSite(t)
+	s.stamp = "A"
+	s.status[actionsPath] = 413
+	e, wow := siteEngine(t, s.URL)
+	writeSaved(t, wow, "A", actionsFile(signup("a1"), signup("a2"), signup("a3")))
+	for i := 0; i < 5; i++ {
+		e.round()
+	}
+	waiting := "Changes made in game are waiting: the site answered 413."
+	if len(e.cfg.Acked) != 0 || len(e.cfg.Errors) != 0 || hasLog(e, waiting) != 1 || e.State().Status != "ok" {
+		t.Fatalf("acked %v, errors %v, status %q, log %v", e.cfg.Acked, e.cfg.Errors, e.State().Status, logTexts(e))
+	}
+	if data := dataOf(t, wow); !strings.Contains(data, "ForeverLoggedAcks = \"\"\n") || !strings.Contains(data, "ForeverLoggedSyncErrors = [==[\n]==]") {
+		t.Fatalf("CompanionData.lua = %q", data)
+	}
+	s.set(func() { delete(s.status, actionsPath) })
+	e.round()
+	if fmt.Sprint(e.cfg.Acked) != "[a1 a2 a3]" || len(e.cfg.Errors) != 0 || hasLog(e, "Sent 3 changes made in game to the site.") != 1 {
+		t.Fatalf("once the site takes them: acked %v, errors %v, log %v", e.cfg.Acked, e.cfg.Errors, logTexts(e))
 	}
 }
 
@@ -427,31 +479,39 @@ func TestCycleRefusesAnActionItCannotRead(t *testing.T) {
 	}
 }
 
-// What the companion remembers of an action without an outcome goes with the action: when the addon drops it, and
-// in the settings between rounds.
+// What the companion remembers of an action without an outcome goes with the action: in the settings between rounds
+// (so a restart does not start the hour again), and away when the addon drops the action.
 func TestRoundRemembersAnActionWithoutAnOutcome(t *testing.T) {
 	s := newFakeSite(t)
 	s.silent["a2"] = true
+	clock := setClock(t, stampNow)
 	e, wow := siteEngine(t, s.URL)
 	writeSaved(t, wow, "A", actionsFile(signup("a1"), signup("a2")))
-	e.round()
-	e.round()
-	if saved := loadConfig(); saved.ActionMissed["a2"] != 2 || fmt.Sprint(saved.Acked) != "[a1]" {
-		t.Fatalf("companion.json after two rounds: missed %v, acked %v", saved.ActionMissed, saved.Acked)
-	}
 	said := "A signup was not saved: The site gave no answer for this change. Try it again."
+	for i := 0; i < 6; i++ {
+		*clock = stampNow.Add(time.Duration(i) * 2 * time.Second)
+		e.round()
+	}
+	if saved := loadConfig(); saved.ActionMissed["a2"] != stampNow.Unix() || fmt.Sprint(saved.Acked) != "[a1]" {
+		t.Fatalf("companion.json after six rounds in ten seconds: missed %v, acked %v", saved.ActionMissed, saved.Acked)
+	}
+	if hasLog(e, said) != 0 || s.hits(actionsPath) != 6 || strings.Contains(dataOf(t, wow), "a2^") {
+		t.Fatalf("%d requests, log %v", s.hits(actionsPath), logTexts(e))
+	}
+	// An hour after the first request without an outcome, the companion answers the action itself.
+	*clock = stampNow.Add(actionGiveUp)
 	e.round()
 	e.round()
-	if hasLog(e, said) != 1 || s.hits(actionsPath) != 3 || fmt.Sprint(e.cfg.Acked) != "[a1 a2]" {
-		t.Fatalf("%d requests, acked %v, log %v", s.hits(actionsPath), e.cfg.Acked, logTexts(e))
+	if hasLog(e, said) != 1 || s.hits(actionsPath) != 7 || fmt.Sprint(e.cfg.Acked) != "[a1 a2]" || len(e.cfg.ActionMissed) != 0 {
+		t.Fatalf("%d requests, acked %v, missed %v, log %v", s.hits(actionsPath), e.cfg.Acked, e.cfg.ActionMissed, logTexts(e))
 	}
 	if !strings.Contains(dataOf(t, wow), "\na2^The site gave no answer for this change. Try it again.]==]") {
 		t.Fatalf("CompanionData.lua = %q", dataOf(t, wow))
 	}
-	// The addon dropped an action that was still being counted: the count goes too.
-	c := Config{Server: s.URL, Token: "flc_x", WoW: wow, Errors: map[string]string{}, ActionMissed: map[string]int{"a7": 2, "a2": 1}}
+	// The addon dropped an action that was still being remembered: the memory goes too.
+	c := Config{Server: s.URL, Token: "flc_x", WoW: wow, Errors: map[string]string{}, ActionMissed: map[string]int64{"a7": 1798300000}}
 	var site siteText
-	if _, err := cycle(&c, &site, plan{}); err != nil || len(c.ActionMissed) != 1 || c.ActionMissed["a2"] != 2 {
+	if _, err := cycle(&c, &site, plan{}); err != nil || len(c.ActionMissed) != 1 || c.ActionMissed["a2"] != clock.Unix() {
 		t.Fatalf("after a round: %v, missed %v", err, c.ActionMissed)
 	}
 }

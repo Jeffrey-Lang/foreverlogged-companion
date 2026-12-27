@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Actions (addon 3.0): what the player did in the addon's window for the site to carry out, such as a signup with a
@@ -97,10 +98,9 @@ func actionLabel(kind string) string {
 // unlinked token is an error: trouble with the actions never stops the round, and what was not answered goes again
 // next round.
 //
-// Two things would otherwise go on for ever, so the companion ends them itself. A request the site finds too big
-// (413) goes again at half the size, and one action that is too big on its own is answered here, as refused. An
-// action the site gives no outcome for while it answers the request goes again, and after actionGiveUp such requests
-// it is answered here too (c.ActionMissed counts them).
+// A request the site finds too big (413) goes again at half the size. An action the site gives no outcome for while it
+// answers the request goes again with every request; c.ActionMissed remembers when that first happened, and when it is
+// still so actionGiveUp later the action is answered here, as refused, or it would go for ever.
 func sendActions(c *Config, waiting []action) (done int, notes []string, trouble string, err error) {
 	if len(waiting) == 0 {
 		return 0, nil, "", nil
@@ -109,7 +109,7 @@ func sendActions(c *Config, waiting []action) (done int, notes []string, trouble
 		c.Errors = map[string]string{}
 	}
 	if c.ActionMissed == nil {
-		c.ActionMissed = map[string]int{}
+		c.ActionMissed = map[string]int64{}
 	}
 	n := len(waiting)
 	if n > maxActions {
@@ -141,10 +141,8 @@ func sendActions(c *Config, waiting []action) (done int, notes []string, trouble
 		return 0, nil, "", errUnlinked
 	case status == 404:
 		return 0, nil, "Changes made in game are waiting: this site cannot take them yet.", nil
-	case status == 413:
-		// One action alone is too much for the site: it would stand in the way of the others for ever.
-		return 0, []string{refuse(c, batch[0].ID, batch[0].Kind, tooBigAction)}, "", nil
 	case status != 200:
+		// Also a 413 for one action alone: an action is at most maxActionBytes, so that says nothing about the action.
 		return 0, nil, fmt.Sprintf("Changes made in game are waiting: the site answered %d.", status), nil
 	case res.Results == nil:
 		return 0, nil, "Changes made in game are waiting: the site's answer could not be read.", nil
@@ -172,11 +170,17 @@ func sendActions(c *Config, waiting []action) (done int, notes []string, trouble
 		c.Errors[x.ID] = reason
 		notes = append(notes, actionLabel(a.Kind)+" was not saved: "+reason)
 	}
+	at := now()
 	for _, a := range batch {
 		if _, left := sent[a.ID]; !left {
 			continue
 		}
-		if c.ActionMissed[a.ID]++; c.ActionMissed[a.ID] >= actionGiveUp {
+		first, missed := c.ActionMissed[a.ID]
+		switch {
+		case !missed || time.Unix(first, 0).After(at):
+			// The first time (or a time from a clock that was ahead): from now on the site has actionGiveUp.
+			c.ActionMissed[a.ID] = at.Unix()
+		case at.Sub(time.Unix(first, 0)) >= actionGiveUp:
 			delete(c.ActionMissed, a.ID)
 			notes = append(notes, refuse(c, a.ID, a.Kind, unansweredAction))
 		}
@@ -196,16 +200,16 @@ func refuse(c *Config, id, kind, reason string) string {
 }
 
 // What the addon shows the player for an action the companion answered in the site's place: one it could not pass on,
-// one the site kept giving no outcome for, and one the site finds too big on its own.
+// and one the site kept giving no outcome for.
 const (
 	unreadAction     = "The companion could not read this change. Update the add-on and the companion."
 	unansweredAction = "The site gave no answer for this change. Try it again."
-	tooBigAction     = "The site could not take this change: it is too big."
 )
 
-// actionGiveUp is how many requests the site may answer without an outcome for an action before the companion answers
-// it itself.
-const actionGiveUp = 3
+// actionGiveUp is how long the site may answer requests without an outcome for an action before the companion answers
+// it itself: as long as a real pull or a BIS place is tried (marks.go). The number of requests in that time says
+// nothing: one wrong answer of the site would otherwise cost every waiting action of every player within seconds.
+const actionGiveUp = giveUpAfter
 
 // refuseUnread answers the actions the companion cannot read itself, as refused: the id goes into c.Acked and the
 // reason into c.Errors, so the addon drops the action and tells the player. One that was answered before is left as it
