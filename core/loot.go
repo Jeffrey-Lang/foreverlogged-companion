@@ -95,7 +95,7 @@ func decodeField(s string) string {
 func readLoot(s saved) []lootRecord {
 	var out []lootRecord
 	at := map[string]int{}
-	for _, b := range s {
+	for _, b := range s.texts {
 		m := lootPattern.FindSubmatch(b)
 		if m == nil {
 			continue
@@ -143,7 +143,8 @@ func splitRefusal(id string) (string, int) {
 
 // sendLoot posts the awards the site has not answered yet. It returns how many the site took and notes for the
 // player. Only an unlinked token is an error: loot trouble never aborts the round, and what was not answered goes
-// again next round.
+// again next round. When not every file could be read (s.partial), nothing is forgotten of an award that is not in
+// what was read: it may be in the file that could not be read.
 func sendLoot(c *Config, s saved) (int, []string, error) {
 	if c.LootSent == nil {
 		c.LootSent = map[string]LootTaken{}
@@ -160,15 +161,17 @@ func sendLoot(c *Config, s saved) (int, []string, error) {
 		inOutbox[r.Key] = r.Version
 	}
 	// Forget what left the outbox, and refusals of a version the outbox no longer has.
-	for key := range c.LootSent {
-		if _, ok := inOutbox[key]; !ok {
-			delete(c.LootSent, key)
+	if !s.partial {
+		for key := range c.LootSent {
+			if _, ok := inOutbox[key]; !ok {
+				delete(c.LootSent, key)
+			}
 		}
-	}
-	for id := range c.LootRefused {
-		key, v := splitRefusal(id)
-		if have, ok := inOutbox[key]; !ok || have != v {
-			delete(c.LootRefused, id)
+		for id := range c.LootRefused {
+			key, v := splitRefusal(id)
+			if have, ok := inOutbox[key]; !ok || have != v {
+				delete(c.LootRefused, id)
+			}
 		}
 	}
 
@@ -248,8 +251,10 @@ func sendLoot(c *Config, s saved) (int, []string, error) {
 
 	// The addon reads the refused awards still in its outbox from ForeverLoggedSyncErrors.
 	for id := range c.Errors {
-		if strings.HasPrefix(id, "loot:") {
-			delete(c.Errors, id)
+		if key, loot := strings.CutPrefix(id, "loot:"); loot {
+			if _, read := inOutbox[key]; read || !s.partial {
+				delete(c.Errors, id)
+			}
 		}
 	}
 	for _, r := range records {

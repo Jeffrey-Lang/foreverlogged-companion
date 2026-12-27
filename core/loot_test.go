@@ -206,6 +206,30 @@ func TestSendLootForgetsWhatLeftTheOutbox(t *testing.T) {
 	}
 }
 
+// What was read is not everything when one account's file could not be read. An award that is not in it may be in
+// that file: nothing about it is forgotten, or it would go again (and its refusal would leave the addon) for as long
+// as the file cannot be read.
+func TestSendLootForgetsNothingWhenNotEverythingWasRead(t *testing.T) {
+	srv := newLootServer(t)
+	srv.answer[lootKey(2)] = "refused:Broken."
+	c := lootConfig(t, srv.URL, award(1, 1), award(2, 1))
+	_, _, _ = sendLoot(&c, savedOf(c.WoW))
+	// The file with both awards cannot be read; another account's file has a new award.
+	part := saved{texts: [][]byte{[]byte(lootFile(award(3, 1)))}, partial: true}
+	if n, notes, err := sendLoot(&c, part); n != 1 || notes != nil || err != nil {
+		t.Fatalf("a partial read: %d, %q, %v", n, notes, err)
+	}
+	if len(c.LootSent) != 2 || len(c.LootRefused) != 1 || c.Errors["loot:"+lootKey(2)] != "Broken." {
+		t.Fatalf("sent %v, refused %v, errors %v", c.LootSent, c.LootRefused, c.Errors)
+	}
+	// Everything can be read again: nothing goes twice.
+	posts := len(srv.posts)
+	writeSaved(t, c.WoW, "B", lootFile(award(3, 1)))
+	if n, _, _ := sendLoot(&c, savedOf(c.WoW)); n != 0 || len(srv.posts) != posts {
+		t.Fatalf("after the file came back: sent %d, %d more posts", n, len(srv.posts)-posts)
+	}
+}
+
 func TestSendLootRetriesWhatTheSiteCouldNotStore(t *testing.T) {
 	srv := newLootServer(t)
 	srv.answer[lootKey(1)] = "retry"

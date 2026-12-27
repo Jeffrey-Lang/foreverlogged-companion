@@ -37,6 +37,8 @@ async function chooseFolder() {
 function banner(s: State): [string, string, string, string, HTMLButtonElement[]] {
     switch (s.status) {
         case "ok":
+            // In sync, except for something the companion says in its message: a game account it cannot read.
+            if (s.message) return ["warn", "!", "Not everything is synced", s.message, [action("Sync now", () => Companion.SyncNow())]];
             return ["ok", "\u2713", "In sync", "Last synced " + (s.lastSync ? clock(s.lastSync) : "just now") + " · checks every " + (s.every || 30) + " seconds",
                 [action("Sync now", () => Companion.SyncNow())]];
         case "unlinked":
@@ -87,7 +89,7 @@ function render(s: State, autostart: boolean) {
     $("code-value").textContent = s.linkCode;
 
     const account = $("account");
-    const dot = el("span", "dot " + (s.status === "ok" ? "ok" : s.status === "error" ? "bad" : "warn"), "");
+    const dot = el("span", "dot " + (s.status === "ok" && !s.message ? "ok" : s.status === "error" ? "bad" : "warn"), "");
     account.replaceChildren(dot, el("span", "", s.linked ? (s.user || "Linked") : "Not linked"));
 
     $("guilds").hidden = s.guilds.length === 0;

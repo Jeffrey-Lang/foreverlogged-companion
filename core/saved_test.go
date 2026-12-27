@@ -53,26 +53,27 @@ func TestReadSaved(t *testing.T) {
 	writeSaved(t, wow, "B", "second")
 	writeSaved(t, wow, "A", "first")
 	looks := lookAt(wow)
-	s, err := readSaved(wow, looks)
-	if err != nil || len(s) != 2 || string(s[0]) != "first" || string(s[1]) != "second" {
-		t.Fatalf("readSaved = %q, %v", s, err)
+	s, unread, err := readSaved(wow, looks)
+	if err != nil || unread != nil || s.partial || len(s.texts) != 2 || string(s.texts[0]) != "first" || string(s.texts[1]) != "second" {
+		t.Fatalf("readSaved = %q, %v, %v", s.texts, unread, err)
 	}
 	// The game wrote after the look: what was read may be half a file, and is thrown away.
 	gameWrites(t, wow, "A", "first, written again", time.Now().Add(time.Hour))
-	if s, err := readSaved(wow, looks); !errors.Is(err, errMoved) || s != nil {
-		t.Fatalf("a file that changed since the look: %q, %v", s, err)
+	if s, unread, err := readSaved(wow, looks); !errors.Is(err, errMoved) || unread != nil || len(s.texts) != 0 {
+		t.Fatalf("a file that changed since the look: %q, %v, %v", s.texts, unread, err)
 	}
 	// So is it when another account's file appeared.
 	looks = lookAt(wow)
 	writeSaved(t, wow, "C", "third")
-	if s, err := readSaved(wow, looks); !errors.Is(err, errMoved) || s != nil {
-		t.Fatalf("a new file since the look: %q, %v", s, err)
+	if s, _, err := readSaved(wow, looks); !errors.Is(err, errMoved) || len(s.texts) != 0 {
+		t.Fatalf("a new file since the look: %q, %v", s.texts, err)
 	}
 	// No saved variables at all is no trouble.
-	if s, err := readSaved(t.TempDir(), nil); err != nil || len(s) != 0 {
-		t.Fatalf("an empty folder: %q, %v", s, err)
+	if s, unread, err := readSaved(t.TempDir(), nil); err != nil || unread != nil || s.partial || len(s.texts) != 0 {
+		t.Fatalf("an empty folder: %q, %v, %v", s.texts, unread, err)
 	}
-	// A file that cannot be read (on Windows: another program holds it) is trouble, never an empty file.
+	// A file that cannot be read (on Windows: another program holds it) is never an empty file: it is named, with
+	// why, and what was read of the others is marked as not everything.
 	if runtime.GOOS == "windows" {
 		return // a file cannot be made unreadable this way there
 	}
@@ -81,8 +82,24 @@ func TestReadSaved(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(savedPath(wow, "B"), 0o644) })
-	if s, err := readSaved(wow, looks); err == nil || errors.Is(err, errMoved) || s != nil {
-		t.Fatalf("a file that cannot be read: %q, %v", s, err)
+	s, unread, err = readSaved(wow, looks)
+	if err != nil || !reflect.DeepEqual(unread, []unreadFile{{account: "B", why: "permission denied"}}) {
+		t.Fatalf("a file that cannot be read: %+v, %v", unread, err)
+	}
+	if !s.partial || len(s.texts) != 2 || string(s.texts[0]) != "first, written again" || string(s.texts[1]) != "third" {
+		t.Fatalf("the files that can be read: %q, partial %v", s.texts, s.partial)
+	}
+}
+
+// The log and the window name the account's folder, so the player knows where to look.
+func TestUnreadText(t *testing.T) {
+	one := []unreadFile{{account: "OLD", why: "permission denied"}}
+	if got, want := unreadText(one), "The saved variables of game account OLD cannot be read (permission denied). What was done in game on that account is not sent until they can."; got != want {
+		t.Errorf("one account:\n%s\nwant\n%s", got, want)
+	}
+	two := append(one, unreadFile{account: "SECOND", why: "access is denied"})
+	if got, want := unreadText(two), "The saved variables of game accounts OLD and SECOND cannot be read (permission denied). What was done in game on those accounts is not sent until they can."; got != want {
+		t.Errorf("two accounts:\n%s\nwant\n%s", got, want)
 	}
 }
 
@@ -105,7 +122,7 @@ func TestARoundForgetsNothingWhenAFileCannotBeRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(savedPath(wow, "A"), 0o644) })
-	unreadable := "The saved variables of a game account cannot be read (permission denied). Nothing made in game is sent until they can."
+	unreadable := "The saved variables of game account A cannot be read (permission denied). What was done in game on that account is not sent until they can."
 	e.round()
 	e.round()
 	if fmt.Sprint(e.cfg.Acked) != "[6b2f1c00beef a1]" || len(e.cfg.LootSent) != 1 || !strings.Contains(dataOf(t, wow), "ForeverLoggedAcks = \"6b2f1c00beef,a1\"") {
@@ -129,6 +146,75 @@ func TestARoundForgetsNothingWhenAFileCannotBeRead(t *testing.T) {
 	}
 }
 
+// One account's file that stays unreadable (the folder of an account the player no longer uses, say) must not stop
+// what the other accounts do in game for ever. After three rounds the companion goes on with the files it can read.
+// It forgets nothing meanwhile: what looks dropped may be in the file it cannot read. And the window says so while it
+// lasts, with the name of the account's folder.
+func TestARoundGoesOnWithTheAccountsItCanRead(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a file cannot be made unreadable this way on Windows")
+	}
+	s := newFakeSite(t)
+	s.stamp = "A"
+	s.raw["/api/companion/loot"] = `{"results":[{"key":"` + lootKey(1) + `","version":1,"status":"ok"}]}`
+	clock := setClock(t, watchNow)
+	e, wow := siteEngine(t, s.URL)
+	written := time.Date(2026, 12, 27, 20, 0, 0, 0, time.UTC)
+	gameWrites(t, wow, "OLD", savedFile([]string{oldSignup}, []string{signup("b1")})+lootFile(award(1, 1)), written)
+	gameWrites(t, wow, "MAIN", actionsFile(signup("a1")), written)
+	e.round()
+	if fmt.Sprint(e.cfg.Acked) != "[6b2f1c00beef a1 b1]" || len(e.cfg.LootSent) != 1 {
+		t.Fatalf("after the first round: acked %v, loot %v", e.cfg.Acked, e.cfg.LootSent)
+	}
+	if err := os.Chmod(savedPath(wow, "OLD"), 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(savedPath(wow, "OLD"), 0o644) })
+	said := "The saved variables of game account OLD cannot be read (permission denied). What was done in game on that account is not sent until they can."
+	// For a moment it is nothing to tell: two rounds leave everything alone and say nothing.
+	e.round()
+	e.round()
+	if st := e.State(); st.Status != "ok" || st.Message != "" || hasLog(e, said) != 0 {
+		t.Fatalf("after two rounds: status %q, message %q, log %v", st.Status, st.Message, logTexts(e))
+	}
+	// It lasts: the third round says so, in the log once and in the window while it lasts.
+	e.round()
+	if st := e.State(); st.Status != "ok" || st.Message != said || hasLog(e, said) != 1 {
+		t.Fatalf("after three rounds: status %q, message %q, log %v", st.Status, st.Message, logTexts(e))
+	}
+	// The player signs up on the other account and reloads: that goes to the site.
+	gameWrites(t, wow, "MAIN", actionsFile(signup("a1"), signup("a2")), written.Add(time.Hour))
+	settle(e, clock)
+	e.round()
+	if s.hits(actionsPath) != 2 || fmt.Sprint(idsIn(s.body(actionsPath, 1))) != "[a2]" {
+		t.Fatalf("the signup of the account that can be read did not go: %s", s.asked())
+	}
+	// Nothing is forgotten of what may be in the file that cannot be read.
+	if fmt.Sprint(e.cfg.Acked) != "[6b2f1c00beef a1 b1 a2]" || len(e.cfg.LootSent) != 1 || !strings.Contains(dataOf(t, wow), "ForeverLoggedAcks = \"6b2f1c00beef,a1,b1,a2\"") {
+		t.Fatalf("while one file cannot be read: acked %v, loot %v", e.cfg.Acked, e.cfg.LootSent)
+	}
+	// Nor of the other account, while it lasts: the main account dropped a1, and its ack stays.
+	gameWrites(t, wow, "MAIN", actionsFile(signup("a2")), written.Add(2*time.Hour))
+	settle(e, clock)
+	e.round()
+	e.round()
+	if fmt.Sprint(e.cfg.Acked) != "[6b2f1c00beef a1 b1 a2]" || e.State().Message != said || hasLog(e, said) != 1 {
+		t.Fatalf("a later round: acked %v, message %q, log %v", e.cfg.Acked, e.State().Message, logTexts(e))
+	}
+	// The file can be read again: nothing goes twice, the window is plain "in sync" again, and what was dropped is
+	// forgotten after all.
+	if err := os.Chmod(savedPath(wow, "OLD"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	e.round()
+	if s.hits(outboxPath) != 1 || s.hits(actionsPath) != 2 || s.hits("/api/companion/loot") != 1 {
+		t.Fatalf("something went twice: %s", s.asked())
+	}
+	if st := e.State(); st.Status != "ok" || st.Message != "" || fmt.Sprint(e.cfg.Acked) != "[6b2f1c00beef b1 a2]" {
+		t.Fatalf("once it can be read again: status %q, message %q, acked %v", st.Status, st.Message, e.cfg.Acked)
+	}
+}
+
 func TestCycleSaysWhenItLeftTheSavedVariablesAlone(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("a file cannot be made unreadable this way on Windows")
@@ -142,14 +228,21 @@ func TestCycleSaysWhenItLeftTheSavedVariablesAlone(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(savedPath(wow, "A"), 0o644) })
 	c := Config{Server: s.URL, Token: "flc_x", WoW: wow, Errors: map[string]string{}}
 	var site siteText
+	writeSaved(t, wow, "B", actionsFile(signup("b1")))
+	unread := []unreadFile{{account: "A", why: "permission denied"}}
 	r, err := cycle(&c, &site, plan{})
-	if err != nil || !r.busy || r.unread != "permission denied" || !r.fetched || s.hits(actionsPath) != 0 {
+	if err != nil || !r.busy || !reflect.DeepEqual(r.unread, unread) || !r.fetched || s.hits(actionsPath) != 0 {
 		t.Fatalf("round: %+v, %v, asked %q", r, err, s.asked())
+	}
+	// Asked to go on with what can be read, the round sends the other account's action, and still names the file.
+	r, err = cycle(&c, &site, plan{partial: true})
+	if err != nil || r.busy || !reflect.DeepEqual(r.unread, unread) || r.acted != 1 || fmt.Sprint(idsIn(s.body(actionsPath, 0))) != "[b1]" {
+		t.Fatalf("a round that goes on: %+v, %v, asked %q", r, err, s.asked())
 	}
 	if err := os.Chmod(savedPath(wow, "A"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if r, err := cycle(&c, &site, plan{}); err != nil || r.busy || r.unread != "" || r.acted != 1 {
+	if r, err := cycle(&c, &site, plan{}); err != nil || r.busy || r.unread != nil || r.acted != 1 {
 		t.Fatalf("the next round: %+v, %v", r, err)
 	}
 }

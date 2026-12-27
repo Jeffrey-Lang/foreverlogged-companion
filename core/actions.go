@@ -46,7 +46,7 @@ type action struct {
 // that is a word goes on. A line without a usable id is skipped: there is nothing to answer.
 func readActions(s saved) (actions []action, unread []string) {
 	seen := map[string]bool{}
-	for _, data := range s {
+	for _, data := range s.texts {
 		m := actionsPattern.FindSubmatch(data)
 		if m == nil {
 			continue

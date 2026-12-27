@@ -184,7 +184,7 @@ func signup(id string) string {
 
 // savedOf reads the saved variables of a game folder as a round does, for the tests of one reader or sender.
 func savedOf(wow string) saved {
-	s, _ := readSaved(wow, lookAt(wow))
+	s, _, _ := readSaved(wow, lookAt(wow))
 	return s
 }
 

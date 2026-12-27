@@ -81,7 +81,8 @@ type LogLine struct {
 type State struct {
 	Version string `json:"version"`
 	Server  string `json:"server"`
-	// starting, nogame, unlinked, linking, noaddon, ok, error
+	// starting, nogame, unlinked, linking, noaddon, ok, error. With ok the message is empty, or says what is left out
+	// of the sync: a game account whose saved variables cannot be read.
 	Status   string    `json:"status"`
 	Message  string    `json:"message"`
 	Linked   bool      `json:"linked"`
@@ -245,7 +246,7 @@ var unescape = strings.NewReplacer(`\"`, `"`, `\\`, `\`)
 // readOutbox collects the signups the addon saved, from every account's saved variables.
 func readOutbox(s saved) []entry {
 	var out []entry
-	for _, b := range s {
+	for _, b := range s.texts {
 		m := outboxPattern.FindSubmatch(b)
 		if m == nil {
 			continue
@@ -270,7 +271,7 @@ var reportPattern = regexp.MustCompile(`ForeverLoggedReport = "((?:[^"\\]|\\.)*)
 // readReport joins the character reports of every account's saved variables (the addon's Report.lua).
 func readReport(s saved) string {
 	var parts []string
-	for _, b := range s {
+	for _, b := range s.texts {
 		m := reportPattern.FindSubmatch(b)
 		if m == nil {
 			continue
@@ -432,10 +433,10 @@ type result struct {
 	acted         int
 	actionNotes   []string
 	actionTrouble string
-	// busy: this round left the saved variables alone, because the game was writing them or one could not be read
-	// (unread says why, in a few words).
+	// busy: this round left the saved variables alone, because the game was writing them or a file could not be read.
+	// unread: the files that could not be read, also when the round went on with the others (plan.partial).
 	busy   bool
-	unread string
+	unread []unreadFile
 	// fetched: this round fetched the site's text. When it asked the site's stamp first (stampAsked): what the site
 	// answered ("" for none).
 	fetched    bool
@@ -455,6 +456,9 @@ type plan struct {
 	// looked when that was judged: the round reads them as long as they still look like that (nil: it looks itself).
 	busy  bool
 	looks map[string]fileLook
+	// partial: a file has been unreadable for a while (unreadTold rounds). The round goes on with the files it can
+	// read, and forgets nothing.
+	partial bool
 	// stamp is the site's stamp as it answered last, "" when it gave none: then every round fetches, as before 1.7.0.
 	// noStamps: the last ask gave no stamp (the site has none, or it failed), so the round does not ask for one
 	// either: the fast loop asks again when its wait is over.
@@ -463,8 +467,9 @@ type plan struct {
 }
 
 // sendSaved is the game-to-site half of a round: the signups of the old outbox, the actions, the character report and
-// the loot awards, all from the saved variables as they were read once for this round. It returns an error only for
-// what stops the round.
+// the loot awards, all from the saved variables as they were read once for this round. When not every file could be
+// read (s.partial), nothing is forgotten: an entry that is not there may be in the file that could not be read. It
+// returns an error only for what stops the round.
 func sendSaved(c *Config, s saved, r *result) error {
 	acked := map[string]bool{}
 	for _, id := range c.Acked {
@@ -527,18 +532,20 @@ func sendSaved(c *Config, s saved, r *result) error {
 	r.acted, r.actionNotes, r.actionTrouble = acted, append(actionNotes, refuseUnread(c, unread)...), trouble
 
 	// Forget acks and errors once the addon has dropped the entry from its outbox or its actions.
-	var keep []string
-	for _, id := range c.Acked {
-		if have[id] {
-			keep = append(keep, id)
-		} else {
-			delete(c.Errors, id)
+	if !s.partial {
+		var keep []string
+		for _, id := range c.Acked {
+			if have[id] {
+				keep = append(keep, id)
+			} else {
+				delete(c.Errors, id)
+			}
 		}
-	}
-	c.Acked = keep
-	for id := range c.ActionMissed {
-		if !have[id] {
-			delete(c.ActionMissed, id)
+		c.Acked = keep
+		for id := range c.ActionMissed {
+			if !have[id] {
+				delete(c.ActionMissed, id)
+			}
 		}
 	}
 	_ = saveConfig(*c)
@@ -570,20 +577,22 @@ func cycle(c *Config, site *siteText, p plan) (result, error) {
 	}
 	r.busy = p.busy
 	if !r.busy {
-		// Every file is read once, for all the readers. When the game was writing meanwhile, or a file could not be
-		// read, nothing of it is used: the round sends nothing and forgets nothing.
+		// Every file is read once, for all the readers. When the game was writing meanwhile, nothing of it is used: the
+		// round sends nothing and forgets nothing. So it is when a file could not be read, until that has lasted a
+		// while (p.partial): then the round goes on with the other files, and forgets nothing.
 		looks := p.looks
 		if looks == nil {
 			looks = lookAt(c.WoW)
 		}
-		s, err := readSaved(c.WoW, looks)
-		if err != nil {
+		s, unread, err := readSaved(c.WoW, looks)
+		r.unread = unread
+		switch {
+		case err != nil, len(unread) > 0 && !p.partial:
 			r.busy = true
-			if !errors.Is(err, errMoved) {
-				r.unread = whyUnread(err)
+		default:
+			if err := sendSaved(c, s, &r); err != nil {
+				return r, err
 			}
-		} else if err := sendSaved(c, s, &r); err != nil {
-			return r, err
 		}
 	}
 
@@ -670,9 +679,11 @@ type Engine struct {
 	// actionsTrouble is the last problem with the actions request as a whole (actions.go), so the same one is logged
 	// once.
 	actionsTrouble string
-	// unreadRounds is how many rounds in a row could not read a saved variables file: when it lasts, the player hears
-	// it.
+	// unreadRounds is how many rounds in a row could not read a saved variables file. When it lasts (unreadTold), the
+	// rounds go on with the files that can be read, and the player hears which cannot: unreadSaid is that sentence,
+	// in the log once and in the window while it lasts.
 	unreadRounds int
+	unreadSaid   string
 	// What the site said last (stamp.go), read and written with the lock held: its text with the stamp it was fetched
 	// with (site), its stamp as it answered last ("" when it gave none; stamp), that the last ask gave none
 	// (noStamps), and that the next round fetches the text whatever the stamp says (fetchNext).
@@ -1028,7 +1039,7 @@ func (e *Engine) round() {
 	}
 	site := e.site
 	// The first round, and one that follows trouble, fetches the site's text whatever the stamp says.
-	p := plan{fetch: e.fetchNext || e.state.Status != "ok", stamp: e.stamp, noStamps: e.noStamps}
+	p := plan{fetch: e.fetchNext || e.state.Status != "ok", stamp: e.stamp, noStamps: e.noStamps, partial: e.unreadRounds >= unreadTold}
 	e.fetchNext = false
 	e.mu.Unlock()
 	// The round looks at the saved variables itself. When they are not at rest (the game wrote just now and may not be
@@ -1093,14 +1104,17 @@ func (e *Engine) round() {
 			}
 			e.actionsTrouble = r.actionTrouble
 		}
-		// A file that cannot be read for a moment is nothing to tell. When it lasts, nothing made in game goes out.
+		// A file that cannot be read for a moment is nothing to tell. When it lasts, the player hears which account it
+		// is, and the next rounds go on with the files that can be read (plan.partial).
 		switch {
-		case r.unread != "":
-			if e.unreadRounds++; e.unreadRounds == unreadTold {
-				e.log("warn", "The saved variables of a game account cannot be read ("+r.unread+"). Nothing made in game is sent until they can.")
+		case len(r.unread) > 0:
+			e.unreadRounds++
+			if said := unreadText(r.unread); e.unreadRounds >= unreadTold && said != e.unreadSaid {
+				e.unreadSaid = said
+				e.log("warn", said)
 			}
 		case !r.busy:
-			e.unreadRounds = 0
+			e.unreadRounds, e.unreadSaid = 0, ""
 		}
 		if r.reported > 0 {
 			e.log("ok", fmt.Sprintf("Sent %d character%s to the site.", r.reported, map[bool]string{true: "", false: "s"}[r.reported == 1]))
@@ -1146,7 +1160,8 @@ func (e *Engine) round() {
 		case err != nil:
 			e.state.Status, e.state.Message = "error", err.Error()
 		default:
-			e.state.Status, e.state.Message = "ok", ""
+			// In sync, except for what is in a file that cannot be read: the window says so while it lasts.
+			e.state.Status, e.state.Message = "ok", e.unreadSaid
 			e.state.LastSync = now().Format(time.RFC3339)
 			e.state.User, e.state.Guilds = r.user, r.guilds
 			if r.sent > 0 {

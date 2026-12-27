@@ -6,15 +6,21 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 )
 
 // The game keeps an addon's saved variables per account, in WTF/Account/<account>/SavedVariables/ForeverLogged.lua, and
 // writes them at /reload and at logout. The companion reads the file of every account under the game folder. A round
 // reads each file once and hands that text to all its readers (the signups, the actions, the report, the loot). The
-// game may be writing a file at that very moment, so the round looks at the files before and after: when one could
-// not be read or looks different afterwards, what was read is thrown away and the round sends nothing and forgets
-// nothing. A file read half would look like an addon that dropped its entries.
+// game may be writing a file at that very moment, so the round looks at the files before and after: when they look
+// different afterwards, what was read is thrown away and the round sends nothing and forgets nothing. A file read half
+// would look like an addon that dropped its entries.
+//
+// A file that cannot be read is never an empty file either. For unreadTold rounds the round leaves all the saved
+// variables alone: on Windows the game may hold the file for a moment. When it lasts, the rounds go on with the
+// files that can be read, so one account's file does not stop the others for ever, and they forget nothing meanwhile:
+// what looks dropped may be in the file that cannot be read. The window says so while it lasts.
 
 // savedFiles lists the saved variables file of every account that has one, in the order of the account names. The
 // accounts are listed, not matched with a pattern: a game folder may have a [ or a ] in its path.
@@ -60,36 +66,52 @@ func sameLooks(a, b map[string]fileLook) bool {
 	return true
 }
 
-// saved is what a round read of the saved variables: the text of every account's file, in the order of the accounts.
-type saved [][]byte
+// saved is what a round read of the saved variables: the text of every account's file it could read, in the order of
+// the accounts. partial: a file could not be read and is not in it. What the texts do not hold may still be in that
+// file, so nothing may be forgotten because it is missing here.
+type saved struct {
+	texts   [][]byte
+	partial bool
+}
+
+// unreadFile is a saved variables file that could not be read: the name of its account's folder, and why in a few
+// words.
+type unreadFile struct{ account, why string }
 
 // errMoved says that the saved variables did not look the same after they were read as before.
 var errMoved = errors.New("the saved variables changed while they were read")
 
-// readSaved reads every account's saved variables once. looks is how the files looked just before. It returns an
-// error, and nothing of what it read, when the game may be writing them: a file could not be read, or the files do
-// not look the same afterwards (errMoved).
-func readSaved(wow string, looks map[string]fileLook) (saved, error) {
+// readSaved reads every account's saved variables once. looks is how the files looked just before. A file that could
+// not be read is listed in unread, and what was read is then marked partial. It returns errMoved, and nothing of what
+// it read, when the files do not look the same afterwards: the game may be writing them.
+func readSaved(wow string, looks map[string]fileLook) (s saved, unread []unreadFile, err error) {
 	files := make([]string, 0, len(looks))
 	for f := range looks {
 		files = append(files, f)
 	}
 	sort.Strings(files)
-	var out saved
 	for _, f := range files {
 		data, err := os.ReadFile(f)
 		if err != nil {
-			return nil, err
+			unread = append(unread, unreadFile{account: accountOf(f), why: whyUnread(err)})
+			continue
 		}
-		out = append(out, data)
+		s.texts = append(s.texts, data)
 	}
 	if !sameLooks(lookAt(wow), looks) {
-		return nil, errMoved
+		return saved{}, nil, errMoved
 	}
-	return out, nil
+	s.partial = len(unread) > 0
+	return s, unread, nil
 }
 
-// unreadTold is after how many rounds in a row that could not read a file the player is told.
+// accountOf is the name of the account's folder a saved variables file lies in.
+func accountOf(file string) string {
+	return filepath.Base(filepath.Dir(filepath.Dir(file)))
+}
+
+// unreadTold is after how many rounds in a row that could not read a file the player is told, and the rounds go on
+// with the files that can be read.
 const unreadTold = 3
 
 // whyUnread says in a few words why a saved variables file could not be read, without its path.
@@ -99,4 +121,18 @@ func whyUnread(err error) string {
 		return pe.Err.Error()
 	}
 	return err.Error()
+}
+
+// unreadText says which saved variables cannot be read, for the log and the window: by the name of the account's
+// folder, so the player knows where to look.
+func unreadText(unread []unreadFile) string {
+	names := make([]string, len(unread))
+	for i, u := range unread {
+		names[i] = u.account
+	}
+	which, whose := "game account "+names[0], "that account"
+	if len(names) > 1 {
+		which, whose = "game accounts "+strings.Join(names[:len(names)-1], ", ")+" and "+names[len(names)-1], "those accounts"
+	}
+	return "The saved variables of " + which + " cannot be read (" + unread[0].why + "). What was done in game on " + whose + " is not sent until they can."
 }
