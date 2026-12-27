@@ -21,6 +21,7 @@ func TestReadActions(t *testing.T) {
 		"a6b2f1c5ee50^^1798300000^Bronwyn",                   // no kind
 		"a6b2f1c9cc90^sign up^1798300000^Bronwyn",            // a kind that is not a word
 		"a6b2f1c6ff60^signup^soon^Bronwyn",                   // the time is not a number
+		"a6b2f1cabb00^signup^99999999999999999999^Bronwyn",   // nor is this one: far too big
 		`a\"6^signup^1798300000^Bronwyn`,                     // an id that would break the data file
 		"a6b2f1c7aa70^account.name^1798300000^"+strings.Repeat("x", maxActionBytes),
 		"a6b2f1c003fa^signup^1798300999^Bronwyn^"+raidID+"^absent^^", // the same id again
@@ -41,7 +42,7 @@ func TestReadActions(t *testing.T) {
 	}
 	// With an id the companion can answer the addon. Without one the line is skipped: so are the line without an id,
 	// the one whose id is not a word, and the second line with an id seen before.
-	wantUnread := []string{"broken", "a6b2f1c5ee50", "a6b2f1c9cc90", "a6b2f1c6ff60", "a6b2f1c7aa70"}
+	wantUnread := []string{"broken", "a6b2f1c5ee50", "a6b2f1c9cc90", "a6b2f1c6ff60", "a6b2f1cabb00", "a6b2f1c7aa70"}
 	if !reflect.DeepEqual(unread, wantUnread) {
 		t.Fatalf("unread = %q, want %q", unread, wantUnread)
 	}
@@ -116,9 +117,13 @@ func TestSendActionsTrouble(t *testing.T) {
 	if _, _, trouble, err := sendActions(&c, todo); err != nil || trouble != "Changes made in game are waiting: the site's answer could not be read." {
 		t.Fatalf("unreadable: %q, %v", trouble, err)
 	}
+	if len(c.ActionMissed) != 0 {
+		t.Fatalf("an answer that could not be read counted against the action: %v", c.ActionMissed)
+	}
+	// An answer of the site without an outcome for this id is no trouble with the request: the action goes again.
 	s.set(func() { s.raw[actionsPath] = `{"results":[{"id":"zz","ok":true},{"id":"a\"1","ok":true}]}` })
-	if _, _, trouble, _ := sendActions(&c, todo); trouble == "" || len(c.Acked) != 0 {
-		t.Fatalf("answers for other ids: %q, acked %v", trouble, c.Acked)
+	if _, notes, trouble, _ := sendActions(&c, todo); trouble != "" || notes != nil || len(c.Acked) != 0 || c.ActionMissed["a1"] != 1 {
+		t.Fatalf("answers for other ids: %q, %q, acked %v, missed %v", trouble, notes, c.Acked, c.ActionMissed)
 	}
 	// One answer per id counts, and a refusal without a reason still gets one.
 	s.set(func() {
@@ -128,8 +133,8 @@ func TestSendActionsTrouble(t *testing.T) {
 	if n != 0 || err != nil || trouble != "" || len(notes) != 1 || notes[0] != "A signup was not saved: The site did not accept this." {
 		t.Fatalf("answered twice: %d, %q, %q, %v", n, notes, trouble, err)
 	}
-	if fmt.Sprint(c.Acked) != "[a1]" || c.Errors["a1"] != "The site did not accept this." {
-		t.Fatalf("acked %v, errors %v", c.Acked, c.Errors)
+	if fmt.Sprint(c.Acked) != "[a1]" || c.Errors["a1"] != "The site did not accept this." || len(c.ActionMissed) != 0 {
+		t.Fatalf("acked %v, errors %v, missed %v", c.Acked, c.Errors, c.ActionMissed)
 	}
 	// A site that cannot be reached.
 	c = Config{Server: "http://127.0.0.1:1", Token: "flc_x"}
@@ -141,6 +146,81 @@ func TestSendActionsTrouble(t *testing.T) {
 	before := s.hits(actionsPath)
 	if n, _, trouble, err := sendActions(&c, nil); n != 0 || trouble != "" || err != nil || s.hits(actionsPath) != before {
 		t.Fatalf("nothing waiting: %d, %q, %v", n, trouble, err)
+	}
+}
+
+// The site answers the other actions of a request and never this one (it will not take its id, say). After three
+// requests like that the companion answers it itself, or it would go for ever.
+func TestSendActionsGivesUpOnAnActionTheSiteNeverAnswers(t *testing.T) {
+	s := newFakeSite(t)
+	s.silent["a2"] = true
+	c := Config{Server: s.URL, Token: "flc_x"}
+	a1 := action{ID: "a1", Kind: "signup", At: 1798300000, Fields: []string{}}
+	a2 := action{ID: "a2", Kind: "event.create", At: 1798300060, Fields: []string{}}
+	if done, notes, trouble, err := sendActions(&c, []action{a1, a2}); done != 1 || notes != nil || trouble != "" || err != nil {
+		t.Fatalf("first request: %d, %q, %q, %v", done, notes, trouble, err)
+	}
+	if fmt.Sprint(c.Acked) != "[a1]" || c.ActionMissed["a2"] != 1 {
+		t.Fatalf("after one request: acked %v, missed %v", c.Acked, c.ActionMissed)
+	}
+	// A request that fails as a whole says nothing about the action.
+	s.set(func() { s.status[actionsPath] = 503 })
+	if _, _, trouble, _ := sendActions(&c, []action{a2}); trouble == "" || c.ActionMissed["a2"] != 1 {
+		t.Fatalf("a failed request: %q, missed %v", trouble, c.ActionMissed)
+	}
+	s.set(func() { delete(s.status, actionsPath) })
+	if _, notes, _, _ := sendActions(&c, []action{a2}); notes != nil || c.ActionMissed["a2"] != 2 || len(c.Acked) != 1 {
+		t.Fatalf("after two: notes %q, acked %v, missed %v", notes, c.Acked, c.ActionMissed)
+	}
+	done, notes, trouble, err := sendActions(&c, []action{a2})
+	said := "A planned raid was not saved: The site gave no answer for this change. Try it again."
+	if done != 0 || trouble != "" || err != nil || len(notes) != 1 || notes[0] != said {
+		t.Fatalf("after three: %d, %q, %q, %v", done, notes, trouble, err)
+	}
+	if fmt.Sprint(c.Acked) != "[a1 a2]" || c.Errors["a2"] != unansweredAction || len(c.ActionMissed) != 0 {
+		t.Fatalf("after three: acked %v, errors %v, missed %v", c.Acked, c.Errors, c.ActionMissed)
+	}
+	// An outcome after all clears the count.
+	c = Config{Server: s.URL, Token: "flc_x"}
+	_, _, _, _ = sendActions(&c, []action{a2})
+	s.set(func() { delete(s.silent, "a2") })
+	if done, _, _, _ := sendActions(&c, []action{a2}); done != 1 || len(c.ActionMissed) != 0 {
+		t.Fatalf("an outcome after a miss: %d, missed %v", done, c.ActionMissed)
+	}
+}
+
+// A request the site finds too big (413) goes again at half the size, in the same round.
+func TestSendActionsHalvesARequestThatIsTooBig(t *testing.T) {
+	s := newFakeSite(t)
+	s.heavy["b030"] = true
+	var many []action
+	for i := 1; i <= 60; i++ {
+		many = append(many, action{ID: fmt.Sprintf("b%03d", i), Kind: "account.lead", At: 1798300000, Fields: []string{"ashen-vale"}})
+	}
+	c := Config{Server: s.URL, Token: "flc_x"}
+	done, notes, trouble, err := sendActions(&c, many)
+	if done != 25 || notes != nil || trouble != "" || err != nil || len(c.Acked) != 25 {
+		t.Fatalf("sendActions = %d, %q, %q, %v with %d acked", done, notes, trouble, err, len(c.Acked))
+	}
+	var sizes []int
+	for i := 0; i < s.hits(actionsPath); i++ {
+		sizes = append(sizes, len(idsIn(s.body(actionsPath, i))))
+	}
+	if fmt.Sprint(sizes) != "[50 25]" {
+		t.Fatalf("requests of %v actions, want [50 25]", sizes)
+	}
+	// One action that is too big on its own would stand in the way of the others for ever: the companion answers it.
+	c = Config{Server: s.URL, Token: "flc_x"}
+	done, notes, trouble, err = sendActions(&c, many[29:32])
+	said := "An account change was not saved: The site could not take this change: it is too big."
+	if done != 0 || trouble != "" || err != nil || len(notes) != 1 || notes[0] != said {
+		t.Fatalf("too big on its own: %d, %q, %q, %v", done, notes, trouble, err)
+	}
+	if fmt.Sprint(c.Acked) != "[b030]" || c.Errors["b030"] != tooBigAction {
+		t.Fatalf("too big on its own: acked %v, errors %v", c.Acked, c.Errors)
+	}
+	if done, _, _, _ := sendActions(&c, many[30:32]); done != 2 {
+		t.Fatalf("the others after it: %d", done)
 	}
 }
 
@@ -344,6 +424,35 @@ func TestCycleRefusesAnActionItCannotRead(t *testing.T) {
 	writeSaved(t, wow, "A", actionsFile())
 	if _, err := cycle(&c, &site, plan{stamp: "A"}); err != nil || len(c.Acked) != 0 || len(c.Errors) != 0 {
 		t.Fatalf("after the addon dropped it: %v, acked %v, errors %v", err, c.Acked, c.Errors)
+	}
+}
+
+// What the companion remembers of an action without an outcome goes with the action: when the addon drops it, and
+// in the settings between rounds.
+func TestRoundRemembersAnActionWithoutAnOutcome(t *testing.T) {
+	s := newFakeSite(t)
+	s.silent["a2"] = true
+	e, wow := siteEngine(t, s.URL)
+	writeSaved(t, wow, "A", actionsFile(signup("a1"), signup("a2")))
+	e.round()
+	e.round()
+	if saved := loadConfig(); saved.ActionMissed["a2"] != 2 || fmt.Sprint(saved.Acked) != "[a1]" {
+		t.Fatalf("companion.json after two rounds: missed %v, acked %v", saved.ActionMissed, saved.Acked)
+	}
+	said := "A signup was not saved: The site gave no answer for this change. Try it again."
+	e.round()
+	e.round()
+	if hasLog(e, said) != 1 || s.hits(actionsPath) != 3 || fmt.Sprint(e.cfg.Acked) != "[a1 a2]" {
+		t.Fatalf("%d requests, acked %v, log %v", s.hits(actionsPath), e.cfg.Acked, logTexts(e))
+	}
+	if !strings.Contains(dataOf(t, wow), "\na2^The site gave no answer for this change. Try it again.]==]") {
+		t.Fatalf("CompanionData.lua = %q", dataOf(t, wow))
+	}
+	// The addon dropped an action that was still being counted: the count goes too.
+	c := Config{Server: s.URL, Token: "flc_x", WoW: wow, Errors: map[string]string{}, ActionMissed: map[string]int{"a7": 2, "a2": 1}}
+	var site siteText
+	if _, err := cycle(&c, &site, plan{}); err != nil || len(c.ActionMissed) != 1 || c.ActionMissed["a2"] != 2 {
+		t.Fatalf("after a round: %v, missed %v", err, c.ActionMissed)
 	}
 }
 

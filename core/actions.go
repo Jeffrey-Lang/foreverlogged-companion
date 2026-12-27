@@ -59,7 +59,10 @@ func readActions(s saved) (actions []action, unread []string) {
 			seen[id] = true
 			var at int64
 			if len(f) >= 3 {
-				at, _ = strconv.ParseInt(f[2], 10, 64)
+				var err error
+				if at, err = strconv.ParseInt(f[2], 10, 64); err != nil {
+					at = 0 // not a number, or one that is far too big
+				}
 			}
 			if len(raw) > maxActionBytes || len(f) < 3 || !actionWord.MatchString(f[1]) || at <= 0 {
 				unread = append(unread, id)
@@ -93,6 +96,11 @@ func actionLabel(kind string) string {
 // carried out, a note per refusal, and the trouble with the request as a whole ("" when there was none). Only an
 // unlinked token is an error: trouble with the actions never stops the round, and what was not answered goes again
 // next round.
+//
+// Two things would otherwise go on for ever, so the companion ends them itself. A request the site finds too big
+// (413) goes again at half the size, and one action that is too big on its own is answered here, as refused. An
+// action the site gives no outcome for while it answers the request goes again, and after actionGiveUp such requests
+// it is answered here too (c.ActionMissed counts them).
 func sendActions(c *Config, waiting []action) (done int, notes []string, trouble string, err error) {
 	if len(waiting) == 0 {
 		return 0, nil, "", nil
@@ -100,18 +108,32 @@ func sendActions(c *Config, waiting []action) (done int, notes []string, trouble
 	if c.Errors == nil {
 		c.Errors = map[string]string{}
 	}
-	batch := waiting
-	if len(batch) > maxActions {
-		batch = batch[:maxActions]
+	if c.ActionMissed == nil {
+		c.ActionMissed = map[string]int{}
 	}
+	n := len(waiting)
+	if n > maxActions {
+		n = maxActions
+	}
+	// Results is nil when the answer is not the site's: a proxy's page, or nothing at all.
 	var res struct {
-		Results []struct {
+		Results *[]struct {
 			ID    string
 			OK    bool
 			Error string
 		}
 	}
-	status, callErr := call("POST", c.Server+"/api/companion/actions", c.Token, map[string]any{"entries": batch}, &res)
+	var status int
+	var callErr error
+	for {
+		res.Results = nil
+		status, callErr = call("POST", c.Server+"/api/companion/actions", c.Token, map[string]any{"entries": waiting[:n]}, &res)
+		if callErr != nil || status != 413 || n == 1 {
+			break
+		}
+		n = (n + 1) / 2 // too much at once: half of it, and nothing is lost
+	}
+	batch := waiting[:n]
 	switch {
 	case callErr != nil:
 		return 0, nil, "Changes made in game are waiting: the site could not be reached.", nil
@@ -119,21 +141,25 @@ func sendActions(c *Config, waiting []action) (done int, notes []string, trouble
 		return 0, nil, "", errUnlinked
 	case status == 404:
 		return 0, nil, "Changes made in game are waiting: this site cannot take them yet.", nil
+	case status == 413:
+		// One action alone is too much for the site: it would stand in the way of the others for ever.
+		return 0, []string{refuse(c, batch[0].ID, batch[0].Kind, tooBigAction)}, "", nil
 	case status != 200:
 		return 0, nil, fmt.Sprintf("Changes made in game are waiting: the site answered %d.", status), nil
+	case res.Results == nil:
+		return 0, nil, "Changes made in game are waiting: the site's answer could not be read.", nil
 	}
 	sent := map[string]action{}
 	for _, a := range batch {
 		sent[a.ID] = a
 	}
-	answered := 0
-	for _, x := range res.Results {
+	for _, x := range *res.Results {
 		a, ok := sent[x.ID]
 		if !ok {
 			continue // not an id of this request, or answered before
 		}
 		delete(sent, x.ID)
-		answered++
+		delete(c.ActionMissed, x.ID)
 		c.Acked = append(c.Acked, x.ID)
 		if x.OK {
 			done++
@@ -146,25 +172,45 @@ func sendActions(c *Config, waiting []action) (done int, notes []string, trouble
 		c.Errors[x.ID] = reason
 		notes = append(notes, actionLabel(a.Kind)+" was not saved: "+reason)
 	}
-	if answered == 0 {
-		return 0, nil, "Changes made in game are waiting: the site's answer could not be read.", nil
+	for _, a := range batch {
+		if _, left := sent[a.ID]; !left {
+			continue
+		}
+		if c.ActionMissed[a.ID]++; c.ActionMissed[a.ID] >= actionGiveUp {
+			delete(c.ActionMissed, a.ID)
+			notes = append(notes, refuse(c, a.ID, a.Kind, unansweredAction))
+		}
 	}
 	return done, notes, "", nil
 }
 
-// unreadAction is what the addon shows the player for an action the companion could not pass on.
-const unreadAction = "The companion could not read this change. Update the add-on and the companion."
+// refuse answers an action in the site's place, as refused: the id goes into c.Acked and the reason into c.Errors, so
+// the addon drops the action and tells the player. It returns the note for the log.
+func refuse(c *Config, id, kind, reason string) string {
+	if c.Errors == nil {
+		c.Errors = map[string]string{}
+	}
+	c.Acked = append(c.Acked, id)
+	c.Errors[id] = reason
+	return actionLabel(kind) + " was not saved: " + reason
+}
+
+// What the addon shows the player for an action the companion answered in the site's place: one it could not pass on,
+// one the site kept giving no outcome for, and one the site finds too big on its own.
+const (
+	unreadAction     = "The companion could not read this change. Update the add-on and the companion."
+	unansweredAction = "The site gave no answer for this change. Try it again."
+	tooBigAction     = "The site could not take this change: it is too big."
+)
+
+// actionGiveUp is how many requests the site may answer without an outcome for an action before the companion answers
+// it itself.
+const actionGiveUp = 3
 
 // refuseUnread answers the actions the companion cannot read itself, as refused: the id goes into c.Acked and the
 // reason into c.Errors, so the addon drops the action and tells the player. One that was answered before is left as it
 // is. It returns a note for each new one.
 func refuseUnread(c *Config, unread []string) []string {
-	if len(unread) == 0 {
-		return nil
-	}
-	if c.Errors == nil {
-		c.Errors = map[string]string{}
-	}
 	acked := map[string]bool{}
 	for _, id := range c.Acked {
 		acked[id] = true
@@ -175,9 +221,7 @@ func refuseUnread(c *Config, unread []string) []string {
 			continue
 		}
 		acked[id] = true
-		c.Acked = append(c.Acked, id)
-		c.Errors[id] = unreadAction
-		notes = append(notes, actionLabel("")+" was not saved: "+unreadAction)
+		notes = append(notes, refuse(c, id, "", unreadAction))
 	}
 	return notes
 }

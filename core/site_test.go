@@ -31,6 +31,8 @@ type fakeSite struct {
 	text   string            // its text for /sync
 	stamp  string            // its stamp; "" makes /stamp a 404, as on a site that has none yet
 	refuse map[string]string // an action or signup id it refuses, with the reason
+	silent map[string]bool   // an action id it gives no outcome for
+	heavy  map[string]bool   // an action id that makes a request too big for it: it answers 413
 	status map[string]int    // a path that answers this status instead
 	raw    map[string]string // a path that answers 200 with this body instead
 }
@@ -39,6 +41,7 @@ func newFakeSite(t *testing.T) *fakeSite {
 	t.Helper()
 	s := &fakeSite{
 		bodies: map[string][]string{}, refuse: map[string]string{}, status: map[string]int{}, raw: map[string]string{},
+		silent: map[string]bool{}, heavy: map[string]bool{},
 		text: "FS1^1800000000^Tamsin\ng^ashen-vale^Ashen Vale^raider^1\nc^ashen-vale^Bronwyn^MAGE^60",
 	}
 	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -78,8 +81,15 @@ func newFakeSite(t *testing.T) *fakeSite {
 			}
 			out := []answer{}
 			for i, e := range in.Entries {
+				if s.heavy[e.ID] {
+					w.WriteHeader(http.StatusRequestEntityTooLarge)
+					return
+				}
 				if i == 50 {
 					break // the site reads at most 50
+				}
+				if s.silent[e.ID] {
+					continue
 				}
 				reason, refused := s.refuse[e.ID]
 				out = append(out, answer{ID: e.ID, OK: !refused, Error: reason})

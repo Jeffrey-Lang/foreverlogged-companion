@@ -55,6 +55,9 @@ type Config struct {
 	// an award once the addon dropped it from its outbox (loot.go).
 	LootSent    map[string]LootTaken   `json:"lootSent,omitempty"`
 	LootRefused map[string]LootRefusal `json:"lootRefused,omitempty"`
+	// ActionMissed counts, per action, the requests the site answered without an outcome for it. After actionGiveUp
+	// of them the companion answers the action itself (actions.go). It forgets an action once the addon dropped it.
+	ActionMissed map[string]int `json:"actionMissed,omitempty"`
 }
 
 // Guild is one guild of the linked account, as the dashboard shows it.
@@ -493,6 +496,11 @@ func sendSaved(c *Config, s saved, r *result) error {
 		}
 	}
 	c.Acked = keep
+	for id := range c.ActionMissed {
+		if !saved[id] {
+			delete(c.ActionMissed, id)
+		}
+	}
 	_ = saveConfig(*c)
 
 	reported, notes, err := sendReport(c, s)
@@ -935,6 +943,10 @@ func (e *Engine) round() {
 	for k, v := range e.cfg.LootRefused {
 		cfg.LootRefused[k] = v
 	}
+	cfg.ActionMissed = map[string]int{}
+	for k, v := range e.cfg.ActionMissed {
+		cfg.ActionMissed[k] = v
+	}
 	site := e.site
 	// The first round, and one that follows trouble, fetches the site's text whatever the stamp says.
 	p := plan{fetch: e.fetchNext || e.state.Status != "ok", stamp: e.stamp, noStamps: e.noStamps}
@@ -958,6 +970,7 @@ func (e *Engine) round() {
 		e.cfg.Acked, e.cfg.Errors = cfg.Acked, cfg.Errors
 		e.cfg.ReportHash = cfg.ReportHash
 		e.cfg.LootSent, e.cfg.LootRefused = cfg.LootSent, cfg.LootRefused
+		e.cfg.ActionMissed = cfg.ActionMissed
 		e.site = site
 		if r.stampAsked {
 			e.stamp, e.noStamps = r.stamp, r.noStamps
