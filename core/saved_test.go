@@ -146,6 +146,101 @@ func TestARoundForgetsNothingWhenAFileCannotBeRead(t *testing.T) {
 	}
 }
 
+// A folder that cannot be looked into is not a folder without saved variables: the file may be there. Only "it is not
+// there" means there is none. Anything else counts as a file that cannot be read.
+func TestLookAtKeepsWhatItCannotLookInto(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a folder cannot be closed this way on Windows")
+	}
+	wow := t.TempDir()
+	writeSaved(t, wow, "A", "first")
+	writeSaved(t, wow, "B", "second")
+	accounts := filepath.Join(wow, "WTF", "Account")
+	// The folder of account B cannot be entered.
+	closed := filepath.Join(accounts, "B")
+	if err := os.Chmod(closed, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(closed, 0o755) })
+	looks := lookAt(wow)
+	if len(looks) != 2 || looks[savedPath(wow, "A")].unread != "" || looks[savedPath(wow, "B")].unread != "permission denied" {
+		t.Fatalf("lookAt = %+v", looks)
+	}
+	// That it cannot be looked into is how it looks: when it opens, that is a change.
+	if sameLooks(looks, map[string]fileLook{savedPath(wow, "A"): looks[savedPath(wow, "A")], savedPath(wow, "B"): {}}) {
+		t.Fatal("a file that cannot be looked at looks the same as one that can")
+	}
+	s, unread, err := readSaved(wow, looks)
+	if err != nil || !reflect.DeepEqual(unread, []unreadFile{{account: "B", why: "permission denied"}}) || !s.partial || len(s.texts) != 1 || string(s.texts[0]) != "first" {
+		t.Fatalf("readSaved = %q, %+v, %v", s.texts, unread, err)
+	}
+	// The real pulls and the BIS places read the files that can be looked at, as before.
+	if got := savedFiles(wow); !reflect.DeepEqual(got, []string{savedPath(wow, "A")}) {
+		t.Fatalf("savedFiles = %q", got)
+	}
+	if err := os.Chmod(closed, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// The folder with the accounts itself cannot be listed.
+	if err := os.Chmod(accounts, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(accounts, 0o755) })
+	looks = lookAt(wow)
+	if len(looks) != 1 || looks[accounts].unread != "permission denied" {
+		t.Fatalf("lookAt = %+v", looks)
+	}
+	s, unread, err = readSaved(wow, looks)
+	if err != nil || !reflect.DeepEqual(unread, []unreadFile{{account: "", why: "permission denied"}}) || !s.partial || len(s.texts) != 0 {
+		t.Fatalf("readSaved = %q, %+v, %v", s.texts, unread, err)
+	}
+	if got, want := unreadText(unread), "The folder with the game's accounts cannot be read (permission denied). Nothing made in game is sent until it can."; got != want {
+		t.Fatalf("unreadText =\n%s\nwant\n%s", got, want)
+	}
+	if got := savedFiles(wow); len(got) != 0 {
+		t.Fatalf("savedFiles = %q", got)
+	}
+}
+
+// The folder with the accounts cannot be listed for a while (a backup or a sync program has it, or its rights are
+// wrong). That is not an addon that dropped everything: the round keeps its acks, and nothing goes twice afterwards.
+func TestARoundForgetsNothingWhenTheAccountsCannotBeListed(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a folder cannot be closed this way on Windows")
+	}
+	s := newFakeSite(t)
+	s.stamp = "A"
+	clock := setClock(t, watchNow)
+	e, wow := siteEngine(t, s.URL)
+	gameWrites(t, wow, "A", savedFile([]string{oldSignup}, []string{signup("a1")}), watchNow.Add(-time.Hour))
+	e.round()
+	e.watchTick(watchNow)
+	accounts := filepath.Join(wow, "WTF", "Account")
+	if err := os.Chmod(accounts, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(accounts, 0o755) })
+	said := "The folder with the game's accounts cannot be read (permission denied). Nothing made in game is sent until it can."
+	settle(e, clock)
+	for i := 1; i <= 4; i++ {
+		e.round()
+		if fmt.Sprint(e.cfg.Acked) != "[6b2f1c00beef a1]" || !strings.Contains(dataOf(t, wow), "ForeverLoggedAcks = \"6b2f1c00beef,a1\"") {
+			t.Fatalf("round %d while the folder cannot be listed: acked %v", i, e.cfg.Acked)
+		}
+		if want := map[bool]string{true: said}[i >= unreadTold]; e.State().Message != want {
+			t.Fatalf("round %d: message %q, want %q", i, e.State().Message, want)
+		}
+	}
+	if err := os.Chmod(accounts, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	settle(e, clock)
+	e.round()
+	if s.hits(outboxPath) != 1 || s.hits(actionsPath) != 1 || e.State().Message != "" || hasLog(e, said) != 1 {
+		t.Fatalf("after the folder came back: asked %q, message %q, log %v", s.asked(), e.State().Message, logTexts(e))
+	}
+}
+
 // One account's file that stays unreadable (the folder of an account the player no longer uses, say) must not stop
 // what the other accounts do in game for ever. After three rounds the companion goes on with the files it can read.
 // It forgets nothing meanwhile: what looks dropped may be in the file it cannot read. And the window says so while it

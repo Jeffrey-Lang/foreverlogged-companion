@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -17,40 +18,68 @@ import (
 // different afterwards, what was read is thrown away and the round sends nothing and forgets nothing. A file read half
 // would look like an addon that dropped its entries.
 //
-// A file that cannot be read is never an empty file either. For unreadTold rounds the round leaves all the saved
-// variables alone: on Windows the game may hold the file for a moment. When it lasts, the rounds go on with the
+// A file that cannot be read is never an empty file either, and a folder that cannot be looked into is never a
+// folder without files: only "it is not there" means there is nothing. For unreadTold rounds the round leaves all the
+// saved variables alone: on Windows the game may hold the file for a moment. When it lasts, the rounds go on with the
 // files that can be read, so one account's file does not stop the others for ever, and they forget nothing meanwhile:
 // what looks dropped may be in the file that cannot be read. The window says so while it lasts.
 
-// savedFiles lists the saved variables file of every account that has one, in the order of the account names. The
-// accounts are listed, not matched with a pattern: a game folder may have a [ or a ] in its path.
-func savedFiles(wow string) []string {
-	accounts, _ := os.ReadDir(filepath.Join(wow, "WTF", "Account"))
-	var out []string
-	for _, a := range accounts {
-		file := filepath.Join(wow, "WTF", "Account", a.Name(), "SavedVariables", "ForeverLogged.lua")
-		if st, err := os.Stat(file); err == nil && !st.IsDir() {
-			out = append(out, file)
-		}
-	}
-	return out
+// accountsDir is the folder that holds a folder per game account.
+func accountsDir(wow string) string { return filepath.Join(wow, "WTF", "Account") }
+
+// notThere tells whether an error says that a file is not there: it does not exist, or a part of its path is not a
+// folder. Every other error leaves open that the file is there.
+func notThere(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
 }
 
-// fileLook is how a file looked: when it was written and how big it was.
+// fileLook is how a file looked: when it was written and how big it was. unread: it could not be looked at, and
+// why in a few words. Such a file may be there, so it counts as one that cannot be read.
 type fileLook struct {
-	mod  time.Time
-	size int64
+	mod    time.Time
+	size   int64
+	unread string
+}
+
+// accountFiles looks at the saved variables file of every account. files lists the ones that are there, in the order
+// of the account names, and looks holds how each of them looks. A file that is not there is in neither. One that may
+// be there but could not be looked at (its folder cannot be entered) is in looks only, with why; when the folder
+// with the accounts itself cannot be listed, that folder is. The accounts are listed, not matched with a pattern: a
+// game folder may have a [ or a ] in its path.
+func accountFiles(wow string) (files []string, looks map[string]fileLook) {
+	looks = map[string]fileLook{}
+	dir := accountsDir(wow)
+	accounts, err := os.ReadDir(dir)
+	if err != nil && !notThere(err) {
+		looks[dir] = fileLook{unread: whyUnread(err)}
+	}
+	for _, a := range accounts {
+		if !a.IsDir() && a.Type()&fs.ModeSymlink == 0 {
+			continue // a plain file: no account's folder
+		}
+		file := filepath.Join(dir, a.Name(), "SavedVariables", "ForeverLogged.lua")
+		st, err := os.Stat(file)
+		switch {
+		case err == nil && !st.IsDir():
+			files = append(files, file)
+			looks[file] = fileLook{mod: st.ModTime(), size: st.Size()}
+		case err != nil && !notThere(err):
+			looks[file] = fileLook{unread: whyUnread(err)}
+		}
+	}
+	return files, looks
+}
+
+// savedFiles lists the saved variables file of every account that has one, in the order of the account names.
+func savedFiles(wow string) []string {
+	files, _ := accountFiles(wow)
+	return files
 }
 
 // lookAt notes how every account's saved variables file looks now. A file that is not there is not in it.
 func lookAt(wow string) map[string]fileLook {
-	out := map[string]fileLook{}
-	for _, f := range savedFiles(wow) {
-		if st, err := os.Stat(f); err == nil {
-			out[f] = fileLook{mod: st.ModTime(), size: st.Size()}
-		}
-	}
-	return out
+	_, looks := accountFiles(wow)
+	return looks
 }
 
 func sameLooks(a, b map[string]fileLook) bool {
@@ -59,7 +88,7 @@ func sameLooks(a, b map[string]fileLook) bool {
 	}
 	for f, x := range a {
 		y, ok := b[f]
-		if !ok || !x.mod.Equal(y.mod) || x.size != y.size {
+		if !ok || !x.mod.Equal(y.mod) || x.size != y.size || x.unread != y.unread {
 			return false
 		}
 	}
@@ -74,16 +103,16 @@ type saved struct {
 	partial bool
 }
 
-// unreadFile is a saved variables file that could not be read: the name of its account's folder, and why in a few
-// words.
+// unreadFile is a saved variables file that could not be read: the name of its account's folder ("" for the folder
+// with the accounts itself), and why in a few words.
 type unreadFile struct{ account, why string }
 
 // errMoved says that the saved variables did not look the same after they were read as before.
 var errMoved = errors.New("the saved variables changed while they were read")
 
 // readSaved reads every account's saved variables once. looks is how the files looked just before. A file that could
-// not be read is listed in unread, and what was read is then marked partial. It returns errMoved, and nothing of what
-// it read, when the files do not look the same afterwards: the game may be writing them.
+// not be read, or not even be looked at, is listed in unread, and what was read is then marked partial. It returns
+// errMoved, and nothing of what it read, when the files do not look the same afterwards: the game may be writing them.
 func readSaved(wow string, looks map[string]fileLook) (s saved, unread []unreadFile, err error) {
 	files := make([]string, 0, len(looks))
 	for f := range looks {
@@ -91,6 +120,14 @@ func readSaved(wow string, looks map[string]fileLook) (s saved, unread []unreadF
 	}
 	sort.Strings(files)
 	for _, f := range files {
+		if why := looks[f].unread; why != "" {
+			account := ""
+			if f != accountsDir(wow) {
+				account = accountOf(f)
+			}
+			unread = append(unread, unreadFile{account: account, why: why})
+			continue
+		}
 		data, err := os.ReadFile(f)
 		if err != nil {
 			unread = append(unread, unreadFile{account: accountOf(f), why: whyUnread(err)})
@@ -128,6 +165,9 @@ func whyUnread(err error) string {
 func unreadText(unread []unreadFile) string {
 	names := make([]string, len(unread))
 	for i, u := range unread {
+		if u.account == "" {
+			return "The folder with the game's accounts cannot be read (" + u.why + "). Nothing made in game is sent until it can."
+		}
 		names[i] = u.account
 	}
 	which, whose := "game account "+names[0], "that account"
