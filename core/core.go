@@ -416,6 +416,10 @@ type result struct {
 	fetched    bool
 	stampAsked bool
 	stamp      string
+	// stampMoved: the text was fetched while the site's stamp was another one than the text's. textSame: what came
+	// was the text the companion had already (the time of the answer aside).
+	stampMoved bool
+	textSame   bool
 }
 
 // plan is what the engine asks of one round.
@@ -577,6 +581,8 @@ func cycle(c *Config, site *siteText, p plan) (result, error) {
 		if status != 200 || !strings.HasPrefix(sync.Text, "FS1^") {
 			return r, fmt.Errorf("Reading from the site failed (the site answered %d).", status)
 		}
+		r.stampMoved = p.stamp != "" && site.stamp != "" && p.stamp != site.stamp
+		r.textSame = site.text != "" && withoutStamp(site.text) == withoutStamp(sync.Text)
 		*site = siteText{text: sync.Text, stamp: stamp, at: now()}
 		r.fetched = true
 	}
@@ -651,6 +657,10 @@ type Engine struct {
 	stampNext     time.Time
 	stampFailures int
 	stampPoked    string
+	// A stamp that keeps changing while the text stays the same (stamp.go), with the lock held: how often in a row
+	// that happened, and until when the stamp is not trusted for it.
+	stampIdle int
+	stampOff  time.Time
 	// saved remembers how the saved variables looked (watch.go). The fast loop and the rounds both look, with the
 	// lock held.
 	saved savedWatch
@@ -986,6 +996,18 @@ func (e *Engine) round() {
 		// newer and stays.
 		if r.stampAsked && e.stamp == p.stamp {
 			e.stamp, e.noStamps = r.stamp, r.stamp == ""
+		}
+		// A stamp that keeps changing while the text stays the same costs a full fetch every few seconds. After
+		// stampIdleMax of those in a row it is not trusted for stampOffFor: a round every 30 seconds fetches the text,
+		// as on a site without stamps.
+		if r.fetched && r.stampMoved {
+			if !r.textSame {
+				e.stampIdle = 0
+			} else if e.stampIdle++; e.stampIdle >= stampIdleMax {
+				e.stampIdle, e.stampOff = 0, now().Add(stampOffFor)
+				e.stamp, e.noStamps = "", true
+				e.log("warn", "The site said five times in a row that something changed while nothing had. For ten minutes the companion checks every 30 seconds.")
+			}
 		}
 		if r.acted > 0 {
 			e.log("ok", fmt.Sprintf("Sent %d change%s made in game to the site.", r.acted, map[bool]string{true: "", false: "s"}[r.acted == 1]))

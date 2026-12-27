@@ -8,9 +8,10 @@ import "time"
 // was fetched with; a round fetches the text only then, and every FullEvery whatever the stamp says (cycle in core.go).
 //
 // Without a stamp the companion does what it did before 1.7.0: every round fetches the text. That is so on a site
-// that has no stamps yet (404: the stamp is asked again after stampRetry) and when the ask fails (it is asked again
-// after stampWaits: ever longer, until the first answer). A round does not ask the stamp then: the site is not asked
-// more often than before.
+// that has no stamps yet (404: the stamp is asked again after stampRetry), when the ask fails (it is asked again
+// after stampWaits: ever longer, until the first answer), and when the stamp kept changing while the text stayed the
+// same (stampIdleMax times in a row: it is not asked for stampOffFor). A round does not ask the stamp then: the site
+// is not asked more often than before.
 
 // FullEvery is how often the site's whole text is fetched even when its stamp says nothing changed.
 const FullEvery = 5 * time.Minute
@@ -20,6 +21,13 @@ const stampRetry = 5 * time.Minute
 
 // stampWaits is how long the stamp is left alone after the first, the second and every later ask in a row that failed.
 var stampWaits = []time.Duration{time.Minute, 2 * time.Minute, 5 * time.Minute}
+
+// A stamp may change more often than the text does. When it changed stampIdleMax times in a row and the text that was
+// fetched for it was the same each time, the stamp is not trusted for stampOffFor.
+const (
+	stampIdleMax = 5
+	stampOffFor  = 10 * time.Minute
+)
 
 // stampTimeout is how long the site may take to answer its stamp: much shorter than for the other requests, because
 // the fast loop, which also looks at the saved variables, waits for it.
@@ -49,6 +57,7 @@ func getStamp(server, token string) (string, int) {
 // forgetSite drops what the companion remembers of the site, for another account or site. Call with the lock held.
 func (e *Engine) forgetSite() {
 	e.site, e.stamp, e.noStamps = siteText{}, "", false
+	e.stampIdle, e.stampOff = 0, time.Time{}
 }
 
 // stampTick asks the site's stamp once and asks for a round when it is not the one the text was fetched with. It runs
@@ -56,8 +65,9 @@ func (e *Engine) forgetSite() {
 func (e *Engine) stampTick(now time.Time) {
 	e.mu.Lock()
 	wow, server, token := e.cfg.WoW, e.cfg.Server, e.cfg.Token
+	off := now.Before(e.stampOff)
 	e.mu.Unlock()
-	if wow == "" || token == "" {
+	if wow == "" || token == "" || off {
 		return
 	}
 	link := server + "|" + token

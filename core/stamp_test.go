@@ -1,6 +1,7 @@
 package core
 
 import (
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -318,6 +319,86 @@ func TestRoundKeepsANewerStampOfTheFastLoop(t *testing.T) {
 	e.round()
 	if e.site.stamp != "B" || s.hits(syncPath) != 3 {
 		t.Fatalf("the text's stamp %q after %d fetches", e.site.stamp, s.hits(syncPath))
+	}
+}
+
+// restless makes the site's stamp another one at every ask, as a site would whose stamp holds more than this account's
+// text. At the asks in fresh, the text changes too.
+func restless(s *fakeSite, fresh map[int]bool) {
+	asks := 0
+	s.during = func(path string) {
+		if path != stampPath {
+			return
+		}
+		s.set(func() {
+			asks++
+			s.stamp = fmt.Sprintf("s%d", asks)
+			if fresh[asks] {
+				s.text = fmt.Sprintf("FS1^1800000000^Tamsin\ng^ashen-vale^Ashen Vale^raider^%d", asks)
+			}
+		})
+	}
+}
+
+// A stamp that is another one at every ask while the text stays the same costs a full fetch every five seconds, and
+// nobody would notice. After five of them in a row the stamp is not trusted for ten minutes: the companion is back at
+// a round every 30 seconds, as on a site without stamps, and says so once.
+func TestAStampThatKeepsChangingIsNotTrustedForAWhile(t *testing.T) {
+	s := newFakeSite(t)
+	s.stamp = "s0"
+	restless(s, nil)
+	clock := setClock(t, stampNow)
+	e, _ := siteEngine(t, s.URL)
+	e.round()
+	turn := func(d time.Duration) {
+		*clock = stampNow.Add(d)
+		e.stampTick(*clock)
+		if poked(e) {
+			e.round()
+		}
+	}
+	for d := 5 * time.Second; d <= 60*time.Second; d += 5 * time.Second {
+		turn(d)
+	}
+	said := "The site said five times in a row that something changed while nothing had. For ten minutes the companion checks every 30 seconds."
+	if s.hits(syncPath) != 6 || hasLog(e, said) != 1 || e.stamp != "" || !e.noStamps || e.State().Every != 30 {
+		t.Fatalf("after a minute: %d fetches, stamp %q, every %d, log %v", s.hits(syncPath), e.stamp, e.State().Every, logTexts(e))
+	}
+	// Until the ten minutes are over the stamp is not asked, and a round fetches the text as before 1.7.0.
+	asks := s.hits(stampPath)
+	turn(9 * time.Minute)
+	e.round()
+	if s.hits(stampPath) != asks || s.hits(syncPath) != 7 {
+		t.Fatalf("within the ten minutes: asked %q", s.asked())
+	}
+	// Then it gets another chance.
+	turn(25*time.Second + 10*time.Minute)
+	if s.hits(stampPath) <= asks || e.stamp == "" {
+		t.Fatalf("after the ten minutes: %d asks, stamp %q", s.hits(stampPath)-asks, e.stamp)
+	}
+}
+
+// A stamp that changes because something did change is what it is for: that never counts against it.
+func TestAStampThatBringsSomethingNewIsTrusted(t *testing.T) {
+	s := newFakeSite(t)
+	s.stamp = "s0"
+	// Every fifth ask of the fast loop brings a new text (a round asks too, right before it fetches).
+	restless(s, map[int]bool{10: true, 20: true, 30: true})
+	clock := setClock(t, stampNow)
+	e, _ := siteEngine(t, s.URL)
+	e.round()
+	for d := 5 * time.Second; d <= 90*time.Second; d += 5 * time.Second {
+		*clock = stampNow.Add(d)
+		e.stampTick(*clock)
+		if poked(e) {
+			e.round()
+		}
+	}
+	if e.stamp == "" || e.noStamps || len(logTexts(e)) > 4 {
+		t.Fatalf("stamp %q, log %v", e.stamp, logTexts(e))
+	}
+	if s.hits(syncPath) != 19 {
+		t.Fatalf("%d fetches, want one at the start and one for every turn of the fast loop", s.hits(syncPath))
 	}
 }
 
