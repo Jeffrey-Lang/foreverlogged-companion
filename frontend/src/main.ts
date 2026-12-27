@@ -6,6 +6,7 @@ interface LogLine { at: string; kind: string; text: string }
 interface State {
     version: string; server: string; status: string; message: string; linked: boolean; user: string;
     linkCode: string; linkUrl: string; wow: string; lastSync: string; guilds: Guild[]; log: LogLine[];
+    every: number;
 }
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -36,7 +37,7 @@ async function chooseFolder() {
 function banner(s: State): [string, string, string, string, HTMLButtonElement[]] {
     switch (s.status) {
         case "ok":
-            return ["ok", "\u2713", "In sync", "Last synced " + (s.lastSync ? clock(s.lastSync) : "just now") + " · checks every 30 seconds",
+            return ["ok", "\u2713", "In sync", "Last synced " + (s.lastSync ? clock(s.lastSync) : "just now") + " · checks every " + (s.every || 30) + " seconds",
                 [action("Sync now", () => Companion.SyncNow())]];
         case "unlinked":
             return ["warn", "!", "Not linked yet", s.message, [action("Link account", () => Companion.Link(), true)]];
