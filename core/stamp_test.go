@@ -135,6 +135,9 @@ func TestStampTick(t *testing.T) {
 	if s.asked() != "stamp sync" || e.site.stamp != "A" || e.stamp != "A" || e.noStamps {
 		t.Fatalf("first round: asked %q, site stamp %q, stamp %q", s.asked(), e.site.stamp, e.stamp)
 	}
+	if got, want := e.State().LastSync, stampNow.Format(time.RFC3339); got != want {
+		t.Fatalf("after the round LastSync = %q, want the companion's clock: %q", got, want)
+	}
 	// The same stamp: no round is asked for, a round that comes by fetches nothing, and the companion is in sync.
 	e.stampTick(stampNow.Add(5 * time.Second))
 	if poked(e) {

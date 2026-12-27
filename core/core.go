@@ -1138,7 +1138,7 @@ func (e *Engine) round() {
 			e.state.Status, e.state.Message = "error", err.Error()
 		default:
 			e.state.Status, e.state.Message = "ok", ""
-			e.state.LastSync = time.Now().Format(time.RFC3339)
+			e.state.LastSync = now().Format(time.RFC3339)
 			e.state.User, e.state.Guilds = r.user, r.guilds
 			if r.sent > 0 {
 				e.log("ok", fmt.Sprintf("Sent %d signup%s to the site.", r.sent, map[bool]string{true: "", false: "s"}[r.sent == 1]))
