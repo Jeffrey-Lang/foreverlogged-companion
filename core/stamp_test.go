@@ -386,6 +386,56 @@ func TestAStampThatKeepsChangingIsNotTrustedForAWhile(t *testing.T) {
 	}
 }
 
+// A stamp may change more often than one player's text does: with every change in the guild, say. A change that
+// brings the same text costs one fetch. That is cheaper than doing without the stamp (a fetch every 30 seconds) as
+// long as such changes are more than 30 seconds apart, so only a change that follows the one before within 30
+// seconds counts against the stamp.
+func TestAStampThatChangesNowAndThenIsTrusted(t *testing.T) {
+	s := newFakeSite(t)
+	s.stamp = "g0"
+	clock := setClock(t, stampNow)
+	e, _ := siteEngine(t, s.URL)
+	e.round()
+	changes := 0
+	// change is somebody else in the guild changing something at d: another stamp, the same text for this player.
+	change := func(d time.Duration) {
+		changes++
+		s.set(func() { s.stamp = fmt.Sprintf("g%d", changes) })
+		*clock = stampNow.Add(d)
+		e.stampTick(*clock)
+		if poked(e) {
+			e.round()
+		}
+	}
+	said := "The site said five times in a row that something changed while nothing had. For ten minutes the companion checks every 30 seconds."
+	trusted := func(when string) {
+		t.Helper()
+		if e.stamp == "" || e.noStamps || hasLog(e, said) != 0 || s.hits(syncPath) != 1+changes {
+			t.Fatalf("%s: stamp %q, %d fetches for %d changes, log %v", when, e.stamp, s.hits(syncPath)-1, changes, logTexts(e))
+		}
+	}
+	for i := 1; i <= 10; i++ {
+		change(time.Duration(i) * 31 * time.Second)
+	}
+	trusted("ten changes, each 31 seconds after the one before")
+	// Four within seconds, a pause, and four again: after the pause the count starts over.
+	at := 10 * 31 * time.Second
+	for i := 0; i < 2; i++ {
+		at += 31 * time.Second
+		change(at)
+		for j := 0; j < 3; j++ {
+			at += 5 * time.Second
+			change(at)
+		}
+	}
+	trusted("twice four changes in a row")
+	// The fifth in a row within 30 seconds: now the stamp costs more than doing without it.
+	change(at + 30*time.Second)
+	if e.stamp != "" || !e.noStamps || hasLog(e, said) != 1 || e.State().Every != 30 {
+		t.Fatalf("five in a row: stamp %q, every %d, log %v", e.stamp, e.State().Every, logTexts(e))
+	}
+}
+
 // A stamp that changes because something did change is what it is for: that never counts against it.
 func TestAStampThatBringsSomethingNewIsTrusted(t *testing.T) {
 	s := newFakeSite(t)

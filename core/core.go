@@ -687,9 +687,10 @@ type Engine struct {
 	stampFailures int
 	stampPoked    string
 	// A stamp that keeps changing while the text stays the same (stamp.go), with the lock held: how often in a row
-	// that happened, and until when the stamp is not trusted for it.
-	stampIdle int
-	stampOff  time.Time
+	// that happened and when last, and until when the stamp is not trusted for it.
+	stampIdle   int
+	stampIdleAt time.Time
+	stampOff    time.Time
 	// signAt is when the game or the player last gave a sign (stamp.go), with the lock held. stampAskedAt is when the
 	// fast loop last asked the stamp, and chatLooked and chatLook how the chat log looked to it: all three are its own.
 	signAt       time.Time
@@ -1059,16 +1060,24 @@ func (e *Engine) round() {
 			e.stamp, e.noStamps = r.stamp, r.stamp == ""
 		}
 		// A stamp that keeps changing while the text stays the same costs a full fetch every few seconds. After
-		// stampIdleMax of those in a row it is not trusted for stampOffFor: a round every 30 seconds fetches the text,
-		// as on a site without stamps.
+		// stampIdleMax of those in a row, each within stampIdleWithin of the one before, it is not trusted for
+		// stampOffFor: a round every 30 seconds fetches the text, as on a site without stamps. A stamp may change more
+		// often than this account's text does; changes further apart cost less than doing without the stamp.
 		if r.fetched && r.stampMoved {
-			if !r.textSame {
+			switch {
+			case !r.textSame:
 				e.stampIdle = 0
 				e.signAt = now() // something happened on the site: more may follow
-			} else if e.stampIdle++; e.stampIdle >= stampIdleMax {
-				e.stampIdle, e.stampOff = 0, now().Add(stampOffFor)
-				e.stamp, e.noStamps = "", true
-				e.log("warn", "The site said five times in a row that something changed while nothing had. For ten minutes the companion checks every 30 seconds.")
+			default:
+				if now().Sub(e.stampIdleAt) > stampIdleWithin {
+					e.stampIdle = 0
+				}
+				e.stampIdle, e.stampIdleAt = e.stampIdle+1, now()
+				if e.stampIdle >= stampIdleMax {
+					e.stampIdle, e.stampOff = 0, now().Add(stampOffFor)
+					e.stamp, e.noStamps = "", true
+					e.log("warn", "The site said five times in a row that something changed while nothing had. For ten minutes the companion checks every 30 seconds.")
+				}
 			}
 		}
 		if r.acted > 0 {

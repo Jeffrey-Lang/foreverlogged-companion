@@ -11,8 +11,8 @@ import "time"
 // Without a stamp the companion does what it did before 1.7.0: every round fetches the text. That is so on a site
 // that has no stamps yet (404: the stamp is asked again after stampRetry), when the ask fails (it is asked again
 // after stampWaits: ever longer, until the first answer), and when the stamp kept changing while the text stayed the
-// same (stampIdleMax times in a row: it is not asked for stampOffFor). A round does not ask the stamp then: the site
-// is not asked more often than before.
+// same (stampIdleMax times in a row, each within stampIdleWithin of the one before: it is not asked for stampOffFor).
+// A round does not ask the stamp then: the site is not asked more often than before.
 
 // FullEvery is how often the site's whole text is fetched even when its stamp says nothing changed.
 const FullEvery = 5 * time.Minute
@@ -23,11 +23,14 @@ const stampRetry = 5 * time.Minute
 // stampWaits is how long the stamp is left alone after the first, the second and every later ask in a row that failed.
 var stampWaits = []time.Duration{time.Minute, 2 * time.Minute, 5 * time.Minute}
 
-// A stamp may change more often than the text does. When it changed stampIdleMax times in a row and the text that was
-// fetched for it was the same each time, the stamp is not trusted for stampOffFor.
+// A stamp may change more often than the text does: with every change in the player's guild, say. A change that
+// brings the same text costs a fetch, which is still cheaper than doing without the stamp (a fetch every Interval) as
+// long as such changes are further apart than that. So only a change within stampIdleWithin of the one before counts:
+// after stampIdleMax of those in a row the stamp is not trusted for stampOffFor.
 const (
-	stampIdleMax = 5
-	stampOffFor  = 10 * time.Minute
+	stampIdleMax    = 5
+	stampIdleWithin = 30 * time.Second
+	stampOffFor     = 10 * time.Minute
 )
 
 // The stamp is asked every MarksEvery only while there is a sign of the game or the player, and for livelyFor after
@@ -66,7 +69,7 @@ func getStamp(server, token string) (string, int) {
 // forgetSite drops what the companion remembers of the site, for another account or site. Call with the lock held.
 func (e *Engine) forgetSite() {
 	e.site, e.stamp, e.noStamps = siteText{}, "", false
-	e.stampIdle, e.stampOff = 0, time.Time{}
+	e.stampIdle, e.stampIdleAt, e.stampOff = 0, time.Time{}, time.Time{}
 }
 
 // stampTick asks the site's stamp and asks for a round when it is not the one the text was fetched with. It runs on
