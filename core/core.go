@@ -315,7 +315,11 @@ func luaLong(s string) string {
 	return "[==[\n" + strings.ReplaceAll(s, "]==]", " ") + "]==]"
 }
 
-// dataFile is the Lua file the addon loads.
+// notVersion is what a version must not carry into the data file's Lua string.
+var notVersion = regexp.MustCompile(`[^0-9A-Za-z.+-]`)
+
+// dataFile is the Lua file the addon loads. ForeverLoggedCompanion tells the addon which companion wrote it: addon 3.0
+// saves its actions (actions.go) only when it sees a companion that reads them.
 func dataFile(text string, c Config) string {
 	var errs []string
 	for id, msg := range c.Errors {
@@ -323,6 +327,7 @@ func dataFile(text string, c Config) string {
 	}
 	sort.Strings(errs)
 	return "-- Written by the ForeverLogged companion. Do not edit: it is overwritten.\n" +
+		"ForeverLoggedCompanion = \"" + notVersion.ReplaceAllString(Version, "") + "\"\n" +
 		"ForeverLoggedSync = " + luaLong(text) + "\n" +
 		"ForeverLoggedAcks = \"" + strings.Join(c.Acked, ",") + "\"\n" +
 		"ForeverLoggedSyncErrors = " + luaLong(strings.Join(errs, "\n")) + "\n"
