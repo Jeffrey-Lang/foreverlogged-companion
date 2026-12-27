@@ -87,6 +87,8 @@ type State struct {
 	LastSync string    `json:"lastSync"`
 	Guilds   []Guild   `json:"guilds"`
 	Log      []LogLine `json:"log"`
+	// Every is how many seconds lie between two checks with the site: 5 when it answers its stamp, 30 when it has none.
+	Every int `json:"every"`
 }
 
 var errUnlinked = errors.New("not linked")
@@ -577,6 +579,19 @@ type Engine struct {
 	bisFailures int
 	bisNext     time.Time
 	bisSize     int
+	// What the site said last (stamp.go), read and written with the lock held: its text with the stamp it was fetched
+	// with (site), its stamp as it answered last ("" when it gave none; stamp), that it has no stamps at all
+	// (noStamps), and that the next round fetches the text whatever the stamp says (fetchNext).
+	site      siteText
+	stamp     string
+	noStamps  bool
+	fetchNext bool
+	// The fast loop's own memory of the stamp: the link it belongs to, when to ask again, how many asks failed in a
+	// row, and the change a round was last asked for.
+	stampFor      string
+	stampNext     time.Time
+	stampFailures int
+	stampPoked    string
 }
 
 func NewEngine(onChange func()) *Engine {
@@ -632,6 +647,7 @@ func (e *Engine) SetServer(server string) {
 		e.cfg.Server = v
 		e.cfg.ReportHash = ""
 		forgetLoot(&e.cfg)
+		e.forgetSite()
 	}
 	e.state.Server = e.cfg.Server
 	_ = saveConfig(e.cfg)
@@ -661,6 +677,10 @@ func (e *Engine) State() State {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	s := e.state
+	s.Every = int(Interval / time.Second)
+	if e.stamp != "" {
+		s.Every = int(MarksEvery / time.Second)
+	}
 	s.Guilds = append([]Guild{}, e.state.Guilds...)
 	s.Log = append([]LogLine{}, e.state.Log...)
 	return s
@@ -673,8 +693,13 @@ func (e *Engine) poke() {
 	}
 }
 
-// SyncNow runs a round right away.
-func (e *Engine) SyncNow() { e.poke() }
+// SyncNow runs a round right away, and has it fetch the site's text whatever the stamp says.
+func (e *Engine) SyncNow() {
+	e.mu.Lock()
+	e.fetchNext = true
+	e.mu.Unlock()
+	e.poke()
+}
 
 // SetWoW takes the folder the player chose. It reports false when the game is not in it.
 func (e *Engine) SetWoW(path string) bool {
@@ -687,6 +712,7 @@ func (e *Engine) SetWoW(path string) bool {
 		e.cfg.ReportHash = ""
 	}
 	e.cfg.WoW = dir
+	e.fetchNext = true
 	_ = saveConfig(e.cfg)
 	e.settle()
 	e.log("info", "Game folder set to "+dir)
@@ -781,6 +807,7 @@ func (e *Engine) Link() {
 					e.cfg.Token = got.Token
 					e.cfg.ReportHash = ""
 					forgetLoot(&e.cfg)
+					e.forgetSite()
 					_ = saveConfig(e.cfg)
 					e.state.LinkCode, e.state.LinkURL = "", ""
 					e.state.Status, e.state.Message = "starting", "Linked. Syncing..."
@@ -817,6 +844,7 @@ func (e *Engine) Unlink() {
 	e.cfg.Token = ""
 	e.cfg.ReportHash = ""
 	forgetLoot(&e.cfg)
+	e.forgetSite()
 	_ = saveConfig(e.cfg)
 	e.state.User, e.state.Guilds, e.state.LastSync = "", []Guild{}, ""
 	e.state.Status = ""
@@ -861,11 +889,13 @@ func (e *Engine) round() {
 	for k, v := range e.cfg.LootRefused {
 		cfg.LootRefused[k] = v
 	}
+	site := e.site
+	// The first round, and one that follows trouble, fetches the site's text whatever the stamp says.
+	p := plan{fetch: e.fetchNext || e.state.Status != "ok", stamp: e.stamp, noStamps: e.noStamps}
+	e.fetchNext = false
 	e.mu.Unlock()
 
-	// The engine does not ask the site's stamp yet: every round fetches the text, as before.
-	var site siteText
-	r, err := cycle(&cfg, &site, plan{noStamps: true})
+	r, err := cycle(&cfg, &site, p)
 
 	e.mu.Lock()
 	// The player may have unlinked, changed folder or pointed the companion at another site while the round ran: then
@@ -874,6 +904,10 @@ func (e *Engine) round() {
 		e.cfg.Acked, e.cfg.Errors = cfg.Acked, cfg.Errors
 		e.cfg.ReportHash = cfg.ReportHash
 		e.cfg.LootSent, e.cfg.LootRefused = cfg.LootSent, cfg.LootRefused
+		e.site = site
+		if r.stampAsked {
+			e.stamp, e.noStamps = r.stamp, r.noStamps
+		}
 		if r.reported > 0 {
 			e.log("ok", fmt.Sprintf("Sent %d character%s to the site.", r.reported, map[bool]string{true: "", false: "s"}[r.reported == 1]))
 		}
@@ -903,6 +937,7 @@ func (e *Engine) round() {
 			e.cfg.Token = ""
 			e.cfg.ReportHash = ""
 			forgetLoot(&e.cfg)
+			e.forgetSite()
 			_ = saveConfig(e.cfg)
 			e.state.User, e.state.Guilds = "", []Guild{}
 			e.state.Status = ""
@@ -940,7 +975,8 @@ func (e *Engine) round() {
 	e.onChange()
 }
 
-// Run keeps syncing until the program ends, and looks for real pulls and BIS places every MarksEvery.
+// Run keeps syncing until the program ends: a round every Interval, and at once when something asks for one. Next to
+// it the fast loop looks for real pulls and BIS places every MarksEvery, and asks the site's stamp.
 func (e *Engine) Run() {
 	go func() {
 		for {
@@ -948,6 +984,7 @@ func (e *Engine) Run() {
 			now := time.Now()
 			e.marksTick(now)
 			e.bisTick(now)
+			e.stampTick(now)
 		}
 	}()
 	for {

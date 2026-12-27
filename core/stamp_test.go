@@ -123,3 +123,191 @@ func TestCycleOnASiteWithoutStamps(t *testing.T) {
 		t.Fatalf("a failed ask: %+v, %v", r, err)
 	}
 }
+
+func TestStampTick(t *testing.T) {
+	s := newFakeSite(t)
+	s.stamp = "A"
+	e, _ := siteEngine(t, s.URL)
+	e.round() // the first round: the stamp, then the text
+	if s.asked() != "stamp sync" || e.site.stamp != "A" || e.stamp != "A" || e.noStamps {
+		t.Fatalf("first round: asked %q, site stamp %q, stamp %q", s.asked(), e.site.stamp, e.stamp)
+	}
+	// The same stamp: no round is asked for, a round that comes by fetches nothing, and the companion is in sync.
+	e.stampTick(stampNow.Add(5 * time.Second))
+	if poked(e) {
+		t.Fatal("a round was asked for the same stamp")
+	}
+	if got, want := e.State().LastSync, stampNow.Add(5*time.Second).Format(time.RFC3339); got != want {
+		t.Fatalf("LastSync = %q, want %q", got, want)
+	}
+	e.round()
+	if s.asked() != "stamp sync stamp" {
+		t.Fatalf("asked %q", s.asked())
+	}
+	// Another stamp: one round is asked for, and it fetches the text.
+	s.set(func() { s.stamp = "B" })
+	e.stampTick(stampNow.Add(10 * time.Second))
+	if !poked(e) {
+		t.Fatal("no round was asked for another stamp")
+	}
+	e.stampTick(stampNow.Add(15 * time.Second))
+	if poked(e) {
+		t.Fatal("a second round was asked for the same change")
+	}
+	e.round()
+	if e.site.stamp != "B" || s.hits(syncPath) != 2 {
+		t.Fatalf("site stamp %q, %d fetches", e.site.stamp, s.hits(syncPath))
+	}
+	e.stampTick(stampNow.Add(20 * time.Second))
+	if poked(e) {
+		t.Fatal("a round was asked after the text was fetched")
+	}
+	// The stamp goes back to an earlier one: that is a change too.
+	s.set(func() { s.stamp = "A" })
+	e.stampTick(stampNow.Add(25 * time.Second))
+	if !poked(e) {
+		t.Fatal("no round was asked when the stamp went back")
+	}
+}
+
+func TestStampTickOnASiteWithoutStamps(t *testing.T) {
+	s := newFakeSite(t) // no stamp: the route answers 404
+	e, _ := siteEngine(t, s.URL)
+	e.round()
+	e.stampTick(stampNow)
+	if poked(e) || s.hits(stampPath) != 2 || !e.noStamps {
+		t.Fatalf("%d asks, noStamps %v", s.hits(stampPath), e.noStamps)
+	}
+	// Every round fetches the text, as before 1.7.0, without asking the stamp.
+	e.round()
+	e.round()
+	if s.hits(syncPath) != 3 || s.hits(stampPath) != 2 {
+		t.Fatalf("asked %q", s.asked())
+	}
+	// The stamp is asked again five minutes later, not before.
+	e.stampTick(stampNow.Add(stampRetry - time.Second))
+	if s.hits(stampPath) != 2 {
+		t.Fatal("asked again before the five minutes were over")
+	}
+	e.stampTick(stampNow.Add(stampRetry))
+	if s.hits(stampPath) != 3 {
+		t.Fatal("not asked again after five minutes")
+	}
+	// The site got stamps: a round is asked for, and from then on the text is fetched only when it changed.
+	s.set(func() { s.stamp = "A" })
+	e.stampTick(stampNow.Add(2 * stampRetry))
+	if !poked(e) || e.noStamps {
+		t.Fatalf("no round asked for the first stamp (noStamps %v)", e.noStamps)
+	}
+	e.round()
+	fetches := s.hits(syncPath)
+	e.round()
+	if s.hits(syncPath) != fetches || e.site.stamp != "A" {
+		t.Fatalf("fetched again with the same stamp: asked %q", s.asked())
+	}
+}
+
+func TestStampTickBacksOffAfterThreeFailures(t *testing.T) {
+	s := newFakeSite(t)
+	s.stamp = "A"
+	e, _ := siteEngine(t, s.URL)
+	e.round()
+	s.set(func() { s.status[stampPath] = 500 })
+	for i := 1; i <= 4; i++ {
+		e.stampTick(stampNow.Add(time.Duration(i) * MarksEvery))
+	}
+	if s.hits(stampPath) != 1+backoffAfter || e.stamp != "" || e.noStamps {
+		t.Fatalf("%d asks, stamp %q", s.hits(stampPath), e.stamp)
+	}
+	// Without a stamp the rounds fetch the text again, as before 1.7.0.
+	e.round()
+	if s.hits(syncPath) != 2 {
+		t.Fatalf("%d fetches", s.hits(syncPath))
+	}
+	asks := s.hits(stampPath)
+	e.stampTick(stampNow.Add(3*MarksEvery + backoffFor - time.Second))
+	if s.hits(stampPath) != asks {
+		t.Fatal("asked during the back-off")
+	}
+	s.set(func() { delete(s.status, stampPath) })
+	e.stampTick(stampNow.Add(3*MarksEvery + backoffFor))
+	if s.hits(stampPath) != asks+1 || e.stamp != "A" {
+		t.Fatalf("not asked after the back-off: %d asks, stamp %q", s.hits(stampPath), e.stamp)
+	}
+}
+
+func TestSyncNowFetchesWhateverTheStampSays(t *testing.T) {
+	s := newFakeSite(t)
+	s.stamp = "A"
+	e, _ := siteEngine(t, s.URL)
+	e.round()
+	e.round()
+	if s.hits(syncPath) != 1 {
+		t.Fatalf("%d fetches before Sync now", s.hits(syncPath))
+	}
+	e.SyncNow()
+	if !poked(e) {
+		t.Fatal("Sync now asked for no round")
+	}
+	e.round()
+	e.round()
+	if s.hits(syncPath) != 2 {
+		t.Fatalf("%d fetches after Sync now, want 2", s.hits(syncPath))
+	}
+}
+
+func TestARoundAfterTroubleFetchesAgain(t *testing.T) {
+	s := newFakeSite(t)
+	s.stamp = "A"
+	e, _ := siteEngine(t, s.URL)
+	e.round()
+	s.set(func() { s.status[syncPath] = 500 })
+	e.SyncNow()
+	e.round()
+	if st := e.State(); st.Status != "error" || e.site.text == "" {
+		t.Fatalf("status %q, kept text %q", st.Status, e.site.text)
+	}
+	s.set(func() { delete(s.status, syncPath) })
+	e.round()
+	if st := e.State(); st.Status != "ok" || s.hits(syncPath) != 3 {
+		t.Fatalf("status %q after %d fetches", st.Status, s.hits(syncPath))
+	}
+}
+
+func TestEngineForgetsTheSiteForAnotherLink(t *testing.T) {
+	s := newFakeSite(t)
+	s.stamp = "A"
+	e, _ := siteEngine(t, s.URL)
+	e.round()
+	e.SetServer(s.URL + "/")
+	if e.site.text == "" || e.stamp != "A" {
+		t.Fatal("the same server forgot the site's text")
+	}
+	e.SetServer("http://127.0.0.1:2")
+	if e.site.text != "" || e.stamp != "" {
+		t.Fatalf("another server: text %q, stamp %q", e.site.text, e.stamp)
+	}
+	e.SetServer(s.URL)
+	e.round()
+	if e.site.text == "" {
+		t.Fatal("no text after the round")
+	}
+	e.Unlink()
+	if e.site.text != "" || e.stamp != "" {
+		t.Fatalf("unlinked: text %q, stamp %q", e.site.text, e.stamp)
+	}
+}
+
+func TestStateSaysHowOftenTheCompanionChecks(t *testing.T) {
+	s := newFakeSite(t)
+	e, _ := siteEngine(t, s.URL)
+	e.round()
+	if got := e.State().Every; got != 30 {
+		t.Fatalf("a site without stamps: every %d seconds, want 30", got)
+	}
+	s.set(func() { s.stamp = "A" })
+	e.stampTick(stampNow)
+	if got := e.State().Every; got != 5 {
+		t.Fatalf("a site with stamps: every %d seconds, want 5", got)
+	}
+}
