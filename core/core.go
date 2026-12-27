@@ -416,6 +416,8 @@ type result struct {
 type plan struct {
 	// fetch: fetch the site's text whatever its stamp says (the first round, "Sync now", the round after trouble).
 	fetch bool
+	// busy: the game is writing its saved variables, so this round leaves them alone (watch.go).
+	busy bool
 	// stamp is the site's stamp as it answered last, "" when it gave none: then every round fetches, as before 1.7.0.
 	// noStamps: the site said it has no stamps at all, so the round does not ask for one either.
 	stamp    string
@@ -522,8 +524,10 @@ func cycle(c *Config, site *siteText, p plan) (result, error) {
 	if _, err := os.Stat(filepath.Join(addon, "ForeverLogged.toc")); err != nil {
 		return r, errNoAddon
 	}
-	if err := sendSaved(c, &r); err != nil {
-		return r, err
+	if !p.busy {
+		if err := sendSaved(c, &r); err != nil {
+			return r, err
+		}
 	}
 
 	told := r.sent+r.acted+r.reported+r.looted > 0
@@ -618,6 +622,14 @@ type Engine struct {
 	stampNext     time.Time
 	stampFailures int
 	stampPoked    string
+	// The saved variables (watch.go): how the files looked, for the fast loop only (saved), and what it tells the
+	// rounds, with the lock held: whether the game is writing them right now (savedBusy) and how they looked at its
+	// last look (savedLooks; the map is replaced, never changed).
+	saved      savedWatch
+	savedBusy  bool
+	savedLooks map[string]fileLook
+	// slowAt is when the fast loop last did its five-second work (tick).
+	slowAt time.Time
 }
 
 func NewEngine(onChange func()) *Engine {
@@ -917,9 +929,15 @@ func (e *Engine) round() {
 	}
 	site := e.site
 	// The first round, and one that follows trouble, fetches the site's text whatever the stamp says.
-	p := plan{fetch: e.fetchNext || e.state.Status != "ok", stamp: e.stamp, noStamps: e.noStamps}
+	p := plan{fetch: e.fetchNext || e.state.Status != "ok", busy: e.savedBusy, stamp: e.stamp, noStamps: e.noStamps}
+	looks := e.savedLooks
 	e.fetchNext = false
 	e.mu.Unlock()
+	// The game may have started writing since the fast loop last looked: then too this round leaves the saved
+	// variables alone, and the fast loop asks for a round once they have settled.
+	if !p.busy && looks != nil && !sameLooks(lookAt(cfg.WoW), looks) {
+		p.busy = true
+	}
 
 	r, err := cycle(&cfg, &site, p)
 
@@ -940,11 +958,14 @@ func (e *Engine) round() {
 		for _, msg := range r.actionNotes {
 			e.log("warn", msg)
 		}
-		// Trouble with the request as a whole is noted when it changes, not every round.
-		if r.actionTrouble != "" && r.actionTrouble != e.actionsTrouble {
-			e.log("warn", r.actionTrouble)
+		// Trouble with the request as a whole is noted when it changes, not every round. A round that left the saved
+		// variables alone says nothing about it.
+		if !p.busy {
+			if r.actionTrouble != "" && r.actionTrouble != e.actionsTrouble {
+				e.log("warn", r.actionTrouble)
+			}
+			e.actionsTrouble = r.actionTrouble
 		}
-		e.actionsTrouble = r.actionTrouble
 		if r.reported > 0 {
 			e.log("ok", fmt.Sprintf("Sent %d character%s to the site.", r.reported, map[bool]string{true: "", false: "s"}[r.reported == 1]))
 		}
@@ -964,10 +985,12 @@ func (e *Engine) round() {
 			}
 			e.log("warn", msg)
 		}
-		if lootTrouble != "" && lootTrouble != e.lootTrouble {
-			e.log("warn", lootTrouble)
+		if !p.busy {
+			if lootTrouble != "" && lootTrouble != e.lootTrouble {
+				e.log("warn", lootTrouble)
+			}
+			e.lootTrouble = lootTrouble
 		}
-		e.lootTrouble = lootTrouble
 		before := e.state.Status + "|" + e.state.Message
 		switch {
 		case errors.Is(err, errUnlinked):
@@ -1013,15 +1036,12 @@ func (e *Engine) round() {
 }
 
 // Run keeps syncing until the program ends: a round every Interval, and at once when something asks for one. Next to
-// it the fast loop looks for real pulls and BIS places every MarksEvery, and asks the site's stamp.
+// it runs the fast loop (tick in watch.go).
 func (e *Engine) Run() {
 	go func() {
 		for {
-			time.Sleep(MarksEvery)
-			now := time.Now()
-			e.marksTick(now)
-			e.bisTick(now)
-			e.stampTick(now)
+			time.Sleep(WatchEvery)
+			e.tick(time.Now())
 		}
 	}()
 	for {

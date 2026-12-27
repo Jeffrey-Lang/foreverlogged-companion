@@ -2,6 +2,7 @@ package core
 
 import (
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -87,5 +88,174 @@ func TestSavedWatchStartsOverWhileTheGameKeepsWriting(t *testing.T) {
 	dir := t.TempDir()
 	if empty.look(dir, watchNow) || empty.look(dir, watchNow.Add(time.Minute)) {
 		t.Fatal("an empty folder reported a change")
+	}
+}
+
+func TestWatchTickSendsWhatTheGameWroteWithinSeconds(t *testing.T) {
+	s := newFakeSite(t)
+	s.stamp = "A"
+	e, wow := siteEngine(t, s.URL)
+	written := time.Date(2026, 12, 27, 20, 0, 0, 0, time.UTC)
+	gameWrites(t, wow, "A", actionsFile(), written)
+	e.round() // the round at the start
+	e.watchTick(watchNow)
+	if poked(e) || e.savedBusy {
+		t.Fatal("the first look asked for a round")
+	}
+	// The player signs up in game and reloads: the game writes the saved variables.
+	gameWrites(t, wow, "A", actionsFile(signup("a1")), written.Add(time.Hour))
+	e.watchTick(watchNow.Add(time.Second))
+	if poked(e) || !e.savedBusy {
+		t.Fatal("the change was acted on before the file settled")
+	}
+	// A round that comes by while the game may still be writing leaves the saved variables alone.
+	e.round()
+	if s.hits(actionsPath) != 0 || e.State().Status != "ok" {
+		t.Fatalf("a round read the saved variables while they were being written: %s", s.asked())
+	}
+	// A second later the file still looks the same: a round is asked for, and it sends the signup.
+	e.watchTick(watchNow.Add(2 * time.Second))
+	if !poked(e) || e.savedBusy {
+		t.Fatal("no round was asked for once the file settled")
+	}
+	e.round()
+	if s.hits(actionsPath) != 1 || !strings.Contains(s.body(actionsPath, 0), `"id":"a1"`) {
+		t.Fatalf("the signup did not go: %s", s.asked())
+	}
+	if !strings.Contains(dataOf(t, wow), "ForeverLoggedAcks = \"a1\"") || hasLog(e, "Sent 1 change made in game to the site.") != 1 {
+		t.Fatalf("log %v", logTexts(e))
+	}
+	e.watchTick(watchNow.Add(3 * time.Second))
+	if poked(e) {
+		t.Fatal("a second round was asked for the same change")
+	}
+}
+
+// A file read half looks like an addon that dropped its entries: the companion would forget its acks and send
+// everything again. While the game writes, a round does not look.
+func TestARoundKeepsItsAcksWhileTheGameWrites(t *testing.T) {
+	s := newFakeSite(t)
+	e, wow := siteEngine(t, s.URL)
+	written := time.Date(2026, 12, 27, 20, 0, 0, 0, time.UTC)
+	gameWrites(t, wow, "A", actionsFile(signup("a1")), written)
+	e.round()
+	e.watchTick(watchNow)
+	if len(e.cfg.Acked) != 1 || s.hits(actionsPath) != 1 {
+		t.Fatalf("acked %v after %s", e.cfg.Acked, s.asked())
+	}
+	// The game starts writing the file again: for a moment it holds only its beginning.
+	gameWrites(t, wow, "A", "ForeverLoggedDB = {\r\n", written.Add(time.Hour))
+	e.watchTick(watchNow.Add(time.Second))
+	e.round()
+	if len(e.cfg.Acked) != 1 || !strings.Contains(dataOf(t, wow), "ForeverLoggedAcks = \"a1\"") {
+		t.Fatalf("the ack was forgotten: %v", e.cfg.Acked)
+	}
+	// The whole file is there, with the action still in it: nothing goes again.
+	gameWrites(t, wow, "A", actionsFile(signup("a1")), written.Add(time.Hour))
+	e.watchTick(watchNow.Add(2 * time.Second))
+	e.watchTick(watchNow.Add(3 * time.Second))
+	if !poked(e) {
+		t.Fatal("no round was asked for once the file settled")
+	}
+	e.round()
+	if s.hits(actionsPath) != 1 || len(e.cfg.Acked) != 1 {
+		t.Fatalf("the action went again: %s", s.asked())
+	}
+}
+
+// The fast loop looks once a second. A round that comes by in between looks for itself first: when a file is not as the
+// fast loop last saw it, the game wrote just now and may not be done.
+func TestARoundDoesNotReadWhatTheFastLoopHasNotSeenYet(t *testing.T) {
+	s := newFakeSite(t)
+	e, wow := siteEngine(t, s.URL)
+	written := time.Date(2026, 12, 27, 20, 0, 0, 0, time.UTC)
+	gameWrites(t, wow, "A", actionsFile(), written)
+	e.round()
+	e.watchTick(watchNow)
+	gameWrites(t, wow, "A", actionsFile(signup("a1")), written.Add(time.Hour))
+	e.round()
+	if s.hits(actionsPath) != 0 {
+		t.Fatalf("a round read a file the game had only just written: %s", s.asked())
+	}
+	e.watchTick(watchNow.Add(time.Second))
+	e.watchTick(watchNow.Add(2 * time.Second))
+	if !poked(e) {
+		t.Fatal("no round was asked for once the file settled")
+	}
+	e.round()
+	if s.hits(actionsPath) != 1 {
+		t.Fatalf("the signup did not go: %s", s.asked())
+	}
+}
+
+// Trouble with a whole request is logged once. A round that left the saved variables alone says nothing about it, so
+// the round after it does not log the same trouble again.
+func TestARoundThatLeftTheSavedVariablesAloneKeepsWhatWasSaid(t *testing.T) {
+	s := newFakeSite(t)
+	s.status[actionsPath] = 404
+	s.status["/api/companion/loot"] = 400
+	e, wow := siteEngine(t, s.URL)
+	written := time.Date(2026, 12, 27, 20, 0, 0, 0, time.UTC)
+	gameWrites(t, wow, "A", actionsFile(signup("a1"))+lootFile(award(1, 1)), written)
+	e.round()
+	e.watchTick(watchNow)
+	gameWrites(t, wow, "A", actionsFile(signup("a1"), signup("a2"))+lootFile(award(1, 1)), written.Add(time.Hour))
+	e.watchTick(watchNow.Add(time.Second))
+	e.round() // the game is writing: this round leaves the saved variables alone
+	e.watchTick(watchNow.Add(2 * time.Second))
+	e.round()
+	if s.hits(actionsPath) != 2 || s.hits("/api/companion/loot") != 2 {
+		t.Fatalf("asked %q", s.asked())
+	}
+	for _, said := range []string{
+		"Changes made in game are waiting: this site cannot take them yet.",
+		"The site did not take the loot awards (it answered 400).",
+	} {
+		if hasLog(e, said) != 1 {
+			t.Fatalf("%q is in the log %d times: %v", said, hasLog(e, said), logTexts(e))
+		}
+	}
+}
+
+func TestTickLooksEverySecondAndDoesTheRestEveryFive(t *testing.T) {
+	s := newFakeSite(t)
+	s.stamp = "A"
+	e, wow := siteEngine(t, s.URL)
+	written := time.Date(2026, 12, 27, 20, 0, 0, 0, time.UTC)
+	gameWrites(t, wow, "A", actionsFile(), written)
+	e.round()
+	asks := s.hits(stampPath)
+	e.tick(watchNow) // the first turn does everything once
+	if s.hits(stampPath) != asks+1 {
+		t.Fatalf("the first turn did not ask the stamp: %s", s.asked())
+	}
+	gameWrites(t, wow, "A", actionsFile(signup("a1")), written.Add(time.Hour))
+	e.tick(watchNow.Add(1 * time.Second))
+	e.tick(watchNow.Add(2 * time.Second))
+	if !poked(e) {
+		t.Fatal("the saved variables are not looked at every second")
+	}
+	e.tick(watchNow.Add(3 * time.Second))
+	e.tick(watchNow.Add(4 * time.Second))
+	if s.hits(stampPath) != asks+1 {
+		t.Fatalf("the stamp was asked within five seconds: %s", s.asked())
+	}
+	e.tick(watchNow.Add(5 * time.Second))
+	if s.hits(stampPath) != asks+2 {
+		t.Fatalf("the stamp was not asked after five seconds: %s", s.asked())
+	}
+}
+
+func TestTickWithoutALink(t *testing.T) {
+	s := newFakeSite(t)
+	e, wow := siteEngine(t, s.URL)
+	e.mu.Lock()
+	e.cfg.Token = ""
+	e.mu.Unlock()
+	gameWrites(t, wow, "A", actionsFile(signup("a1")), watchNow)
+	e.tick(watchNow)
+	e.tick(watchNow.Add(5 * time.Second))
+	if poked(e) || s.asked() != "" {
+		t.Fatalf("an unlinked companion asked the site: %q", s.asked())
 	}
 }
