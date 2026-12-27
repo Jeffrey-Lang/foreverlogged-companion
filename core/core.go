@@ -224,9 +224,8 @@ var unescape = strings.NewReplacer(`\"`, `"`, `\\`, `\`)
 
 // readOutbox collects the signups the addon saved, from every account's saved variables.
 func readOutbox(wow string) []entry {
-	files, _ := filepath.Glob(filepath.Join(wow, "WTF", "Account", "*", "SavedVariables", "ForeverLogged.lua"))
 	var out []entry
-	for _, file := range files {
+	for _, file := range savedFiles(wow) {
 		b, err := os.ReadFile(file)
 		if err != nil {
 			continue
@@ -254,10 +253,8 @@ var reportPattern = regexp.MustCompile(`ForeverLoggedReport = "((?:[^"\\]|\\.)*)
 
 // readReport joins the character reports of every account's saved variables (the addon's Report.lua).
 func readReport(wow string) string {
-	files, _ := filepath.Glob(filepath.Join(wow, "WTF", "Account", "*", "SavedVariables", "ForeverLogged.lua"))
-	sort.Strings(files)
 	var parts []string
-	for _, file := range files {
+	for _, file := range savedFiles(wow) {
 		b, err := os.ReadFile(file)
 		if err != nil {
 			continue

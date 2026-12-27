@@ -4,9 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -96,11 +94,9 @@ func decodeField(s string) string {
 
 // readLoot collects the awards of every account's saved variables, each key once at its highest version.
 func readLoot(wow string) []lootRecord {
-	files, _ := filepath.Glob(filepath.Join(wow, "WTF", "Account", "*", "SavedVariables", "ForeverLogged.lua"))
-	sort.Strings(files)
 	var out []lootRecord
 	at := map[string]int{}
-	for _, file := range files {
+	for _, file := range savedFiles(wow) {
 		b, err := os.ReadFile(file)
 		if err != nil {
 			continue

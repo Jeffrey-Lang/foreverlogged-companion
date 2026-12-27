@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"os"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 )
@@ -46,10 +45,8 @@ type action struct {
 // without a kind or a time it can read, or one that is too long. What a kind means is the site's to judge: every kind
 // that is a word goes on. A line without a usable id is skipped: there is nothing to answer.
 func readActions(wow string) (actions []action, unread []string) {
-	files := savedFiles(wow)
-	sort.Strings(files)
 	seen := map[string]bool{}
-	for _, file := range files {
+	for _, file := range savedFiles(wow) {
 		data, err := os.ReadFile(file)
 		if err != nil {
 			continue

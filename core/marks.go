@@ -32,11 +32,6 @@ type savedMark struct {
 
 var marksPattern = regexp.MustCompile(`ForeverLoggedMarks = "((?:[^"\\]|\\.)*)"`)
 
-func savedFiles(wow string) []string {
-	files, _ := filepath.Glob(filepath.Join(wow, "WTF", "Account", "*", "SavedVariables", "ForeverLogged.lua"))
-	return files
-}
-
 // readSavedMarks collects the real pulls the addon saved, from every account's saved variables.
 func readSavedMarks(wow string) []savedMark {
 	var out []savedMark
