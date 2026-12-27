@@ -174,3 +174,190 @@ func TestActionLabel(t *testing.T) {
 		}
 	}
 }
+
+func TestCycleSendsActionsAndWritesTheAnswers(t *testing.T) {
+	s := newFakeSite(t)
+	s.stamp = "A"
+	s.refuse["a2"] = "That raid has already started."
+	wow := gameFolder(t)
+	c := Config{Server: s.URL, Token: "flc_x", WoW: wow, Errors: map[string]string{}}
+	var site siteText
+	if _, err := cycle(&c, &site, plan{}); err != nil {
+		t.Fatal(err)
+	}
+	// The player answers two raids and asks to become a raid leader, then reloads.
+	writeSaved(t, wow, "A", actionsFile(signup("a1"), signup("a2"), "a3^account.lead^1798300180^ashen-vale"))
+	r, err := cycle(&c, &site, plan{stamp: "A"})
+	if err != nil || r.acted != 2 || len(r.actionNotes) != 1 || r.actionNotes[0] != "A signup was not saved: That raid has already started." || r.actionTrouble != "" {
+		t.Fatalf("round: %+v, %v", r, err)
+	}
+	// The site's text is fetched in the same round, after the actions went: it has what they changed.
+	if !r.fetched || s.asked() != "stamp sync actions stamp sync" {
+		t.Fatalf("fetched %v, asked %q", r.fetched, s.asked())
+	}
+	// The addon finds every answered id in the acks and the refusal as "<id>^<reason>" in the errors.
+	data := dataOf(t, wow)
+	if !strings.Contains(data, "\nForeverLoggedAcks = \"a1,a2,a3\"\n") || !strings.Contains(data, "ForeverLoggedSyncErrors = [==[\na2^That raid has already started.]==]") {
+		t.Fatalf("CompanionData.lua = %q", data)
+	}
+	// Answered actions do not go again while the addon still has them.
+	if r, err := cycle(&c, &site, plan{stamp: "A"}); err != nil || r.acted != 0 || r.fetched || s.hits(actionsPath) != 1 {
+		t.Fatalf("second round: %+v, %v with %d requests", r, err, s.hits(actionsPath))
+	}
+	if data := dataOf(t, wow); !strings.Contains(data, "ForeverLoggedAcks = \"a1,a2,a3\"") {
+		t.Fatalf("the acks left the file: %q", data)
+	}
+	// The addon read the answers and dropped the actions: the companion forgets them too.
+	writeSaved(t, wow, "A", actionsFile())
+	if _, err := cycle(&c, &site, plan{stamp: "A"}); err != nil || len(c.Acked) != 0 || len(c.Errors) != 0 {
+		t.Fatalf("after the addon dropped them: %v, acked %v, errors %v", err, c.Acked, c.Errors)
+	}
+	if data := dataOf(t, wow); !strings.Contains(data, "ForeverLoggedAcks = \"\"\n") || strings.Contains(data, "a2^") {
+		t.Fatalf("CompanionData.lua = %q", data)
+	}
+}
+
+func TestCycleSendsFiftyActionsARound(t *testing.T) {
+	s := newFakeSite(t)
+	wow := gameFolder(t)
+	var lines []string
+	for i := 1; i <= 120; i++ {
+		lines = append(lines, fmt.Sprintf("a%03d^account.lead^1798300000^ashen-vale", i))
+	}
+	writeSaved(t, wow, "A", actionsFile(lines...))
+	c := Config{Server: s.URL, Token: "flc_x", WoW: wow, Errors: map[string]string{}}
+	var site siteText
+	for round := 0; round < 4; round++ {
+		if _, err := cycle(&c, &site, plan{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var sizes []int
+	for i := 0; i < s.hits(actionsPath); i++ {
+		sizes = append(sizes, len(idsIn(s.body(actionsPath, i))))
+	}
+	if fmt.Sprint(sizes) != "[50 50 20]" {
+		t.Fatalf("batches = %v, want [50 50 20]", sizes)
+	}
+	if first, last := idsIn(s.body(actionsPath, 0)), idsIn(s.body(actionsPath, 2)); first[0] != "a001" || first[49] != "a050" || last[19] != "a120" {
+		t.Fatalf("the actions go in the addon's order: %v ... %v", first, last)
+	}
+	if len(c.Acked) != 120 {
+		t.Fatalf("acked %d, want 120", len(c.Acked))
+	}
+}
+
+func TestCycleSendsActionsAgainAfterAFailedRound(t *testing.T) {
+	s := newFakeSite(t)
+	s.status[actionsPath] = 500
+	wow := gameFolder(t)
+	writeSaved(t, wow, "A", actionsFile(signup("a1"), signup("a2")))
+	c := Config{Server: s.URL, Token: "flc_x", WoW: wow, Errors: map[string]string{}}
+	var site siteText
+	r, err := cycle(&c, &site, plan{})
+	if err != nil || r.acted != 0 || r.actionTrouble != "Changes made in game are waiting: the site answered 500." {
+		t.Fatalf("a failed request never stops the round: %+v, %v", r, err)
+	}
+	if len(c.Acked) != 0 || !strings.Contains(dataOf(t, wow), "ForeverLoggedAcks = \"\"\n") {
+		t.Fatalf("nothing was answered: acked %v", c.Acked)
+	}
+	s.set(func() { delete(s.status, actionsPath) })
+	if r, err := cycle(&c, &site, plan{}); err != nil || r.acted != 2 || r.actionTrouble != "" {
+		t.Fatalf("the next round: %+v, %v", r, err)
+	}
+	if s.hits(actionsPath) != 2 || s.body(actionsPath, 0) != s.body(actionsPath, 1) {
+		t.Fatalf("the same actions go again: %q then %q", s.body(actionsPath, 0), s.body(actionsPath, 1))
+	}
+}
+
+// Addons before 3.0 keep their signups in ForeverLoggedOutbox: that keeps working next to the actions.
+func TestCycleSendsTheOldOutboxAndTheActions(t *testing.T) {
+	s := newFakeSite(t)
+	s.refuse["6b2f1c00beef"] = "That raid has already started."
+	wow := gameFolder(t)
+	old := "6b2f1c00beef^Bronwyn^" + raidID + "^tentative^1798300000"
+	writeSaved(t, wow, "A", savedFile([]string{old}, []string{signup("a1")}))
+	c := Config{Server: s.URL, Token: "flc_x", WoW: wow, Errors: map[string]string{}}
+	var site siteText
+	r, err := cycle(&c, &site, plan{})
+	if err != nil || r.sent != 0 || len(r.refused) != 1 || r.acted != 1 {
+		t.Fatalf("round: %+v, %v", r, err)
+	}
+	if got := s.asked(); got != "outbox actions stamp sync" {
+		t.Fatalf("requests: %s", got)
+	}
+	if got, want := s.body(outboxPath, 0), `{"entries":[{"id":"6b2f1c00beef","character":"Bronwyn","event":"`+raidID+`","status":"tentative","note":""}]}`; got != want {
+		t.Fatalf("the outbox request changed:\n%s\nwant\n%s", got, want)
+	}
+	data := dataOf(t, wow)
+	if !strings.Contains(data, "ForeverLoggedAcks = \"6b2f1c00beef,a1\"") || !strings.Contains(data, "\n6b2f1c00beef^That raid has already started.]==]") {
+		t.Fatalf("CompanionData.lua = %q", data)
+	}
+	// The addon dropped the signup and still has the action: only the signup is forgotten.
+	writeSaved(t, wow, "A", savedFile(nil, []string{signup("a1")}))
+	if _, err := cycle(&c, &site, plan{}); err != nil || fmt.Sprint(c.Acked) != "[a1]" || len(c.Errors) != 0 {
+		t.Fatalf("after the addon dropped the signup: %v, acked %v, errors %v", err, c.Acked, c.Errors)
+	}
+	if s.hits(outboxPath) != 1 || s.hits(actionsPath) != 1 {
+		t.Fatalf("nothing goes twice: %s", s.asked())
+	}
+}
+
+// An action the companion cannot read (an addon newer than it may write one) never reaches the site: the companion
+// answers it itself, so the addon drops it and tells the player.
+func TestCycleRefusesAnActionItCannotRead(t *testing.T) {
+	s := newFakeSite(t)
+	s.stamp = "A"
+	wow := gameFolder(t)
+	c := Config{Server: s.URL, Token: "flc_x", WoW: wow, Errors: map[string]string{}}
+	var site siteText
+	if _, err := cycle(&c, &site, plan{}); err != nil {
+		t.Fatal(err)
+	}
+	writeSaved(t, wow, "A", actionsFile("a1^signup^soon^Bronwyn", signup("a2"), "^signup^1798300000^Bronwyn"))
+	said := "A change made in game was not saved: The companion could not read this change. Update the add-on and the companion."
+	r, err := cycle(&c, &site, plan{stamp: "A"})
+	if err != nil || r.acted != 1 || len(r.actionNotes) != 1 || r.actionNotes[0] != said {
+		t.Fatalf("round: %+v, %v", r, err)
+	}
+	if ids := idsIn(s.body(actionsPath, 0)); fmt.Sprint(ids) != "[a2]" {
+		t.Fatalf("only the action that can be read goes to the site: %v", ids)
+	}
+	data := dataOf(t, wow)
+	if !strings.Contains(data, "ForeverLoggedAcks = \"a2,a1\"") || !strings.Contains(data, "\na1^The companion could not read this change. Update the add-on and the companion.]==]") {
+		t.Fatalf("CompanionData.lua = %q", data)
+	}
+	// It is said once, and nothing goes again while the addon still has both.
+	if r, err := cycle(&c, &site, plan{stamp: "A"}); err != nil || len(r.actionNotes) != 0 || s.hits(actionsPath) != 1 {
+		t.Fatalf("second round: %+v, %v with %d requests", r, err, s.hits(actionsPath))
+	}
+	// Only an action that cannot be read: nothing is asked of the site, and the file is written from the text kept.
+	writeSaved(t, wow, "A", actionsFile("a3^signup"))
+	r, err = cycle(&c, &site, plan{stamp: "A"})
+	if err != nil || r.fetched || !r.changed || len(r.actionNotes) != 1 || s.hits(actionsPath) != 1 {
+		t.Fatalf("only an unreadable one: %+v, %v, asked %q", r, err, s.asked())
+	}
+	if fmt.Sprint(c.Acked) != "[a3]" || len(c.Errors) != 1 || c.Errors["a3"] != unreadAction {
+		t.Fatalf("acked %v, errors %v", c.Acked, c.Errors)
+	}
+	// The addon dropped it: the companion forgets it.
+	writeSaved(t, wow, "A", actionsFile())
+	if _, err := cycle(&c, &site, plan{stamp: "A"}); err != nil || len(c.Acked) != 0 || len(c.Errors) != 0 {
+		t.Fatalf("after the addon dropped it: %v, acked %v, errors %v", err, c.Acked, c.Errors)
+	}
+}
+
+// A 401 on the actions is handled like on the other routes: the companion is unlinked.
+func TestRoundUnlinksWhenTheSiteRefusesTheTokenForActions(t *testing.T) {
+	s := newFakeSite(t)
+	s.status[actionsPath] = 401
+	e, wow := siteEngine(t, s.URL)
+	writeSaved(t, wow, "A", actionsFile(signup("a1")))
+	e.round()
+	if st := e.State(); e.cfg.Token != "" || st.Status != "unlinked" || st.Message != "This computer was unlinked on the site. Link it again." {
+		t.Fatalf("token %q, state %+v", e.cfg.Token, st)
+	}
+	if s.hits(syncPath) != 0 {
+		t.Fatalf("the round stops there: %s", s.asked())
+	}
+}

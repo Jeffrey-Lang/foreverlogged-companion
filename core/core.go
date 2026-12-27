@@ -400,6 +400,10 @@ type result struct {
 	reportNotes []string
 	looted      int
 	lootNotes   []string
+	// The actions (actions.go): how many the site carried out, a note per refusal, the trouble with the request.
+	acted         int
+	actionNotes   []string
+	actionTrouble string
 	// fetched: this round fetched the site's text. When it asked the site's stamp first (stampAsked): what the site
 	// answered ("" for none) and whether it has no stamps at all.
 	fetched    bool
@@ -418,17 +422,17 @@ type plan struct {
 	noStamps bool
 }
 
-// sendSaved is the game-to-site half of a round: the signups of the outbox, the character report and the loot awards.
-// It returns an error only for what stops the round.
+// sendSaved is the game-to-site half of a round: the signups of the old outbox, the actions, the character report and
+// the loot awards. It returns an error only for what stops the round.
 func sendSaved(c *Config, r *result) error {
 	acked := map[string]bool{}
 	for _, id := range c.Acked {
 		acked[id] = true
 	}
+	saved := map[string]bool{} // the ids the addon still has, in its outbox or in its actions
 	var send []entry
-	inOutbox := map[string]bool{}
 	for _, e := range readOutbox(c.WoW) {
-		inOutbox[e.ID] = true
+		saved[e.ID] = true
 		if !acked[e.ID] {
 			send = append(send, e)
 		}
@@ -453,7 +457,7 @@ func sendSaved(c *Config, r *result) error {
 		}
 		for _, x := range res.Results {
 			c.Acked = append(c.Acked, x.ID)
-			inOutbox[x.ID] = true
+			saved[x.ID] = true
 			if x.OK {
 				r.sent++
 			} else {
@@ -462,10 +466,29 @@ func sendSaved(c *Config, r *result) error {
 			}
 		}
 	}
-	// Forget acks and errors once the addon has dropped the entry from its outbox.
+
+	actions, unread := readActions(c.WoW)
+	var todo []action
+	for _, a := range actions {
+		saved[a.ID] = true
+		if !acked[a.ID] {
+			todo = append(todo, a)
+		}
+	}
+	for _, id := range unread {
+		saved[id] = true
+	}
+	acted, actionNotes, trouble, err := sendActions(c, todo)
+	if err != nil {
+		return err
+	}
+	// An action the companion cannot read never reaches the site: the companion answers it itself, as refused.
+	r.acted, r.actionNotes, r.actionTrouble = acted, append(actionNotes, refuseUnread(c, unread)...), trouble
+
+	// Forget acks and errors once the addon has dropped the entry from its outbox or its actions.
 	var keep []string
 	for _, id := range c.Acked {
-		if inOutbox[id] {
+		if saved[id] {
 			keep = append(keep, id)
 		} else {
 			delete(c.Errors, id)
@@ -503,7 +526,7 @@ func cycle(c *Config, site *siteText, p plan) (result, error) {
 		return r, err
 	}
 
-	told := r.sent+r.reported+r.looted > 0
+	told := r.sent+r.acted+r.reported+r.looted > 0
 	if p.fetch || site.text == "" || told || p.stamp == "" || p.stamp != site.stamp || !now().Before(site.at.Add(FullEvery)) {
 		// The stamp is asked before the text: a change during the fetch then shows as another stamp.
 		stamp := ""
