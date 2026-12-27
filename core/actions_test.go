@@ -122,9 +122,11 @@ func TestSendActionsTrouble(t *testing.T) {
 	if len(c.ActionMissed) != 0 {
 		t.Fatalf("an answer that could not be read counted against the action: %v", c.ActionMissed)
 	}
-	// An answer of the site without an outcome for this id is no trouble with the request: the action goes again.
+	// An answer of the site without an outcome for this id is no trouble with the request: the action goes again, and
+	// the log says that it waits.
 	s.set(func() { s.raw[actionsPath] = `{"results":[{"id":"zz","ok":true},{"id":"a\"1","ok":true}]}` })
-	if _, notes, trouble, _ := sendActions(&c, todo); trouble != "" || notes != nil || len(c.Acked) != 0 || c.ActionMissed["a1"] != stampNow.Unix() {
+	_, notes, trouble, _ := sendActions(&c, todo)
+	if trouble != "" || len(notes) != 1 || notes[0] != "A signup"+waitingAction || len(c.Acked) != 0 || c.ActionMissed["a1"] != stampNow.Unix() {
 		t.Fatalf("answers for other ids: %q, %q, acked %v, missed %v", trouble, notes, c.Acked, c.ActionMissed)
 	}
 	// One answer per id counts, and a refusal without a reason still gets one.
@@ -162,13 +164,16 @@ func TestSendActionsGivesUpOnAnActionTheSiteNeverAnswersAfterAnHour(t *testing.T
 	c := Config{Server: s.URL, Token: "flc_x"}
 	a1 := action{ID: "a1", Kind: "signup", At: 1798300000, Fields: []string{}}
 	a2 := action{ID: "a2", Kind: "event.create", At: 1798300060, Fields: []string{}}
-	if done, notes, trouble, err := sendActions(&c, []action{a1, a2}); done != 1 || notes != nil || trouble != "" || err != nil {
+	// The first request without an outcome: the log says that the action waits, or the player would read nothing
+	// about it for an hour.
+	waits := "A planned raid is waiting: the site gave no answer for it. The companion keeps trying for an hour."
+	if done, notes, trouble, err := sendActions(&c, []action{a1, a2}); done != 1 || len(notes) != 1 || notes[0] != waits || trouble != "" || err != nil {
 		t.Fatalf("first request: %d, %q, %q, %v", done, notes, trouble, err)
 	}
 	if fmt.Sprint(c.Acked) != "[a1]" || c.ActionMissed["a2"] != stampNow.Unix() {
 		t.Fatalf("after one request: acked %v, missed %v", c.Acked, c.ActionMissed)
 	}
-	// Twenty requests within seconds: not one of them is a reason to give up.
+	// Twenty requests within seconds: not one of them is a reason to give up, or to say it again.
 	for i := 1; i <= 20; i++ {
 		*clock = stampNow.Add(time.Duration(i) * time.Second)
 		if _, notes, _, _ := sendActions(&c, []action{a2}); notes != nil {
@@ -208,6 +213,48 @@ func TestSendActionsGivesUpOnAnActionTheSiteNeverAnswersAfterAnHour(t *testing.T
 	s.set(func() { s.silent["a2"] = true })
 	if _, notes, _, _ := sendActions(&c, []action{a2}); notes != nil || c.ActionMissed["a2"] != stampNow.Unix() {
 		t.Fatalf("a first time in the future: notes %q, missed %v", notes, c.ActionMissed)
+	}
+}
+
+// The first time the site gives no outcome for an action, the log says that it waits. It is said once per action,
+// also when the action goes again many times, and actions of one kind that start waiting together share a line: an
+// answer of the site without any outcome must not fill the log.
+func TestSendActionsSaysOnceThatAnActionWaits(t *testing.T) {
+	s := newFakeSite(t)
+	s.raw[actionsPath] = `{"results":[]}`
+	clock := setClock(t, stampNow)
+	c := Config{Server: s.URL, Token: "flc_x"}
+	todo := []action{
+		{ID: "a1", Kind: "signup", At: 1798300000, Fields: []string{}},
+		{ID: "a2", Kind: "account.name", At: 1798300010, Fields: []string{}},
+		{ID: "a3", Kind: "signup", At: 1798300020, Fields: []string{}},
+		{ID: "a4", Kind: "account.spec", At: 1798300030, Fields: []string{}},
+		{ID: "a5", Kind: "signup", At: 1798300040, Fields: []string{}},
+	}
+	done, notes, trouble, err := sendActions(&c, todo)
+	want := []string{"A signup" + waitingAction, "An account change" + waitingAction}
+	if done != 0 || trouble != "" || err != nil || !reflect.DeepEqual(notes, want) {
+		t.Fatalf("the first request: %d, %q, %q, %v\nwant the notes %q", done, notes, trouble, err, want)
+	}
+	if len(c.Acked) != 0 || len(c.Errors) != 0 || len(c.ActionMissed) != 5 {
+		t.Fatalf("the first request: acked %v, errors %v, missed %v", c.Acked, c.Errors, c.ActionMissed)
+	}
+	// They go again and again: it was said.
+	for i := 1; i <= 3; i++ {
+		*clock = stampNow.Add(time.Duration(i) * 30 * time.Second)
+		if _, notes, _, _ := sendActions(&c, todo); notes != nil {
+			t.Fatalf("request %d: said again: %q", i+1, notes)
+		}
+	}
+	// An action that starts waiting later is said, the others are not said again.
+	todo = append(todo, action{ID: "a6", Kind: "event.cancel", At: 1798300050, Fields: []string{}})
+	if _, notes, _, _ := sendActions(&c, todo); !reflect.DeepEqual(notes, []string{"A raid cancellation" + waitingAction}) {
+		t.Fatalf("a later action: %q", notes)
+	}
+	// The site gives one of them its outcome after all, and later none again: that is a new wait, and it is said.
+	s.set(func() { s.raw[actionsPath] = `{"results":[{"id":"a6","ok":true}]}` })
+	if done, notes, _, _ := sendActions(&c, todo); done != 1 || notes != nil {
+		t.Fatalf("an outcome after all: %d, %q", done, notes)
 	}
 }
 
@@ -498,11 +545,16 @@ func TestRoundRemembersAnActionWithoutAnOutcome(t *testing.T) {
 	if hasLog(e, said) != 0 || s.hits(actionsPath) != 6 || strings.Contains(dataOf(t, wow), "a2^") {
 		t.Fatalf("%d requests, log %v", s.hits(actionsPath), logTexts(e))
 	}
+	// During that hour the log is not silent about it: it says once that the action waits.
+	waits := "A signup is waiting: the site gave no answer for it. The companion keeps trying for an hour."
+	if hasLog(e, waits) != 1 {
+		t.Fatalf("six requests without an outcome, and the log says %d times that the action waits: %v", hasLog(e, waits), logTexts(e))
+	}
 	// An hour after the first request without an outcome, the companion answers the action itself.
 	*clock = stampNow.Add(actionGiveUp)
 	e.round()
 	e.round()
-	if hasLog(e, said) != 1 || s.hits(actionsPath) != 7 || fmt.Sprint(e.cfg.Acked) != "[a1 a2]" || len(e.cfg.ActionMissed) != 0 {
+	if hasLog(e, said) != 1 || hasLog(e, waits) != 1 || s.hits(actionsPath) != 7 || fmt.Sprint(e.cfg.Acked) != "[a1 a2]" || len(e.cfg.ActionMissed) != 0 {
 		t.Fatalf("%d requests, acked %v, missed %v, log %v", s.hits(actionsPath), e.cfg.Acked, e.cfg.ActionMissed, logTexts(e))
 	}
 	if !strings.Contains(dataOf(t, wow), "\na2^The site gave no answer for this change. Try it again.]==]") {

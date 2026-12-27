@@ -94,13 +94,15 @@ func actionLabel(kind string) string {
 
 // sendActions posts the actions the site has not answered yet, the first maxActions of them. Every answered id goes
 // into c.Acked and a refusal's reason into c.Errors: the data file takes them from there. It returns how many the site
-// carried out, a note per refusal, and the trouble with the request as a whole ("" when there was none). Only an
-// unlinked token is an error: trouble with the actions never stops the round, and what was not answered goes again
-// next round.
+// carried out, the notes for the log (one per refusal, and one for what started waiting), and the trouble with the
+// request as a whole ("" when there was none). Only an unlinked token is an error: trouble with the actions never
+// stops the round, and what was not answered goes again next round.
 //
 // A request the site finds too big (413) goes again at half the size. An action the site gives no outcome for while it
 // answers the request goes again with every request; c.ActionMissed remembers when that first happened, and when it is
-// still so actionGiveUp later the action is answered here, as refused, or it would go for ever.
+// still so actionGiveUp later the action is answered here, as refused, or it would go for ever. The first time, the
+// log says that the action waits: once per action, and the actions of one kind that start waiting together share a
+// line.
 func sendActions(c *Config, waiting []action) (done int, notes []string, trouble string, err error) {
 	if len(waiting) == 0 {
 		return 0, nil, "", nil
@@ -171,14 +173,22 @@ func sendActions(c *Config, waiting []action) (done int, notes []string, trouble
 		notes = append(notes, actionLabel(a.Kind)+" was not saved: "+reason)
 	}
 	at := now()
+	said := map[string]bool{} // what this request already says is waiting
 	for _, a := range batch {
 		if _, left := sent[a.ID]; !left {
 			continue
 		}
 		first, missed := c.ActionMissed[a.ID]
 		switch {
-		case !missed || time.Unix(first, 0).After(at):
-			// The first time (or a time from a clock that was ahead): from now on the site has actionGiveUp.
+		case !missed:
+			// The first time: from now on the site has actionGiveUp, and the log says that the action waits.
+			c.ActionMissed[a.ID] = at.Unix()
+			if note := actionLabel(a.Kind) + waitingAction; !said[note] {
+				said[note] = true
+				notes = append(notes, note)
+			}
+		case time.Unix(first, 0).After(at):
+			// A time from a clock that was ahead: the site has actionGiveUp from now on.
 			c.ActionMissed[a.ID] = at.Unix()
 		case at.Sub(time.Unix(first, 0)) >= actionGiveUp:
 			delete(c.ActionMissed, a.ID)
@@ -205,6 +215,10 @@ const (
 	unreadAction     = "The companion could not read this change. Update the add-on and the companion."
 	unansweredAction = "The site gave no answer for this change. Try it again."
 )
+
+// waitingAction is what the log says, after the action's name, the first time the site gives no outcome for an action:
+// the companion keeps trying for actionGiveUp, and the player would otherwise read nothing about it all that time.
+const waitingAction = " is waiting: the site gave no answer for it. The companion keeps trying for an hour."
 
 // actionGiveUp is how long the site may answer requests without an outcome for an action before the companion answers
 // it itself: as long as a real pull or a BIS place is tried (marks.go). The number of requests in that time says
