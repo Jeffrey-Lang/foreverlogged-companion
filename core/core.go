@@ -132,10 +132,15 @@ func loadConfig() Config {
 
 func saveConfig(c Config) error {
 	p := ConfigPath()
-	_ = os.MkdirAll(filepath.Dir(p), 0o700)
 	b, _ := json.MarshalIndent(c, "", "  ")
-	// The token is a login: readable by this user only.
-	return os.WriteFile(p, b, 0o600)
+	// A round saves the settings several times: what did not change is not written again.
+	if old, err := os.ReadFile(p); err == nil && bytes.Equal(old, b) {
+		return nil
+	}
+	_ = os.MkdirAll(filepath.Dir(p), 0o700)
+	// The token is a login: readable by this user only. It is written next to the file and moved over it, so whoever
+	// stops the companion halfway keeps the settings, and with them the link to the account.
+	return writeFileMode(p, string(b), 0o600)
 }
 
 // ---------------------------------------------------------------------------
@@ -351,12 +356,31 @@ func withoutStamp(file string) string {
 	return file[:at] + file[at+end:]
 }
 
-func writeFile(path, content string) error {
+// rename moves a file over another one (a test makes it fail); writePause is how long a move that failed waits for the
+// next try.
+var rename = os.Rename
+var writePause = 500 * time.Millisecond
+
+func writeFile(path, content string) error { return writeFileMode(path, content, 0o644) }
+
+// writeFileMode writes content next to path and moves it over path, so that path never holds half a file. On Windows
+// the move fails while another program has path open, and the game has the addon's data file open right after a
+// /reload: the move is tried three times.
+func writeFileMode(path, content string, mode os.FileMode) error {
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(content), 0o644); err != nil {
+	if err := os.WriteFile(tmp, []byte(content), mode); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	var err error
+	for try := 0; try < 3; try++ {
+		if try > 0 {
+			time.Sleep(writePause)
+		}
+		if err = rename(tmp, path); err == nil {
+			return nil
+		}
+	}
+	return err
 }
 
 // summary reads the account's name and guilds out of the site's text (src/lib/addon/sync.ts).
