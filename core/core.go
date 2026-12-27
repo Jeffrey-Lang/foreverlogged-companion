@@ -828,12 +828,13 @@ type Engine struct {
 	stampAskedAt time.Time
 	chatLooked   bool
 	chatLook     fileLook
-	// Whether the game runs (game.go): gameAt is when the fast loop last looked and gameExes the names of the game's
-	// program files as it last read them, both its own; gameRuns is what it found, with the lock held, and false also
-	// when it could not tell.
-	gameAt   time.Time
-	gameExes exeList
-	gameRuns bool
+	// Whether the game runs (game.go): gameAt is when the fast loop last looked, gameExes the names of the game's
+	// program files as it last read them, and gameMissed that its last look failed, all three its own; gameRuns is
+	// what it found, with the lock held, and false also when it could not tell.
+	gameAt     time.Time
+	gameExes   exeList
+	gameMissed bool
+	gameRuns   bool
 	// saved remembers how the saved variables looked (watch.go). The fast loop and the rounds both look, with the
 	// lock held.
 	saved savedWatch

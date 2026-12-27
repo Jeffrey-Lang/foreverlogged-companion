@@ -239,13 +239,19 @@ func TestTheStampIsAskedEveryFiveSecondsWhileTheGameRuns(t *testing.T) {
 	list = append(other, filepath.Join(real, "Wow"))
 	turns(gameEvery)
 	lively("the game runs under the folder's real path")
-	// The list cannot be read, or holds nothing: the companion cannot tell, and the other signs decide.
+	// The list cannot be read. One look that fails says nothing: what the look before it found stays for that one
+	// look. When the next look fails too, the companion cannot tell any more, and the other signs decide.
 	listErr = errors.New("no list")
 	turns(gameEvery)
-	quiet("the programs cannot be listed")
-	listErr, list = nil, nil
+	if got := e.State().Every; got != 5 {
+		t.Fatalf("one failed look at the programs counted as \"the game does not run\": every %d", got)
+	}
 	turns(gameEvery)
-	quiet("the list of programs is empty")
+	quiet("the programs cannot be listed")
+	// The list can be read again, and the game is not in it: that is an answer.
+	listErr, list = nil, other
+	turns(gameEvery)
+	quiet("the programs can be listed again, without the game")
 	e.Touch()
 	lively("a click in the window, without a list of programs")
 	// The companion looks at most every 30 seconds.
@@ -286,6 +292,57 @@ func TestTheGameIsFoundByItsNameWhereOnlyNamesAreGiven(t *testing.T) {
 	emptyFile(t, filepath.Join(wow, "browser.exe"))
 	turns(gameNamesEvery) // the folder is read again after a few minutes
 	lively("another program with the name of a file in the game folder")
+}
+
+// One look at the running programs that fails (ps did not answer in time, say) says nothing about the game: what the
+// look before it found stays for that one look. When the next look fails too, the companion cannot tell any more: the
+// game does not count as running, and the other signs decide.
+func TestOneFailedLookAtTheProgramsSaysNothing(t *testing.T) {
+	s := newFakeSite(t)
+	e, wow := siteEngine(t, s.URL)
+	game := []string{"/sbin/launchd", filepath.Join(wow, "Wow")}
+	other := []string{"/sbin/launchd"}
+	var list []string
+	failing := false
+	defer func(old func() (running, error)) { programs = old }(programs)
+	programs = func() (running, error) {
+		if failing {
+			return running{}, errors.New("no list")
+		}
+		return running{paths: list}, nil
+	}
+	looks := 0
+	// look is the fast loop's next look, half a minute after the one before, at a list of programs or (nil) at a list
+	// that cannot be had. It answers whether the game counts as running afterwards.
+	look := func(paths []string) bool {
+		failing, list = paths == nil, paths
+		looks++
+		e.gameTick(watchNow.Add(time.Duration(looks) * gameEvery))
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		return e.gameRuns
+	}
+	if !look(game) {
+		t.Fatal("the game was not found")
+	}
+	if !look(nil) {
+		t.Fatal("one failed look counted as: the game does not run")
+	}
+	if look(nil) || look(nil) {
+		t.Fatal("after two failed looks in a row the game still counts as running")
+	}
+	// A look that works counts at once, whatever went before.
+	if !look(game) {
+		t.Fatal("the game was not found after failed looks")
+	}
+	// Failed looks with good ones in between: every good one counts, and every single failed one keeps its answer.
+	if !look(nil) || !look(game) || !look(nil) {
+		t.Fatal("a single failed look between good ones counted as: the game does not run")
+	}
+	// What stays is the answer of the look before, also when that was "no game": a failed look never makes one.
+	if look(other) || look(nil) || look(nil) {
+		t.Fatal("a failed look after \"no game\" made a game")
+	}
 }
 
 // An unlinked companion looks at nothing.

@@ -25,8 +25,10 @@ import (
 //   - On macOS ps gives where the program file of each program of this user lies. The game is a program whose file
 //     lies inside the game folder (game_darwin.go).
 //
-// The list stays in memory for the comparison and is never stored or sent. When it cannot be had, or holds nothing,
-// the companion cannot tell, and the other signs decide as before.
+// The list stays in memory for the comparison and is never stored or sent. One look that fails says nothing (the
+// system gave no list, or one without a single program, which cannot be right): what the look before it found stays
+// for that one look. When the next look fails too, the companion cannot tell any more, and the other signs decide as
+// before.
 
 // gameEvery is how often the companion looks whether the game runs. gameNamesEvery is how often it reads which
 // program files the game folder holds.
@@ -153,19 +155,25 @@ func (e *Engine) gameTick(now time.Time) {
 		return
 	}
 	e.mu.Lock()
-	wow, token := e.cfg.WoW, e.cfg.Token
+	wow, token, runs := e.cfg.WoW, e.cfg.Token, e.gameRuns
 	e.mu.Unlock()
 	if wow == "" || token == "" {
 		return
 	}
 	e.gameAt = now
-	runs := false
-	if list, err := programs(); err == nil {
+	list, err := programs()
+	switch {
+	case err == nil:
 		own, _ := os.Executable()
 		runs = gameAmong(list.paths, bothPaths(wow), bothPaths(own))
 		if !runs && len(list.names) > 0 {
 			runs = gameNamed(list.names, e.gameExes.of(wow, filepath.Base(own), now))
 		}
+		e.gameMissed = false
+	case e.gameMissed:
+		runs = false // the second look in a row that failed: the companion cannot tell any more
+	default:
+		e.gameMissed = true // one look that failed says nothing: what the look before it found stays
 	}
 	e.mu.Lock()
 	changed := runs != e.gameRuns
