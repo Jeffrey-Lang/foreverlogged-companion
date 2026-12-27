@@ -34,8 +34,9 @@ const (
 )
 
 // The stamp is asked every MarksEvery only while there is a sign of the game or the player, and for livelyFor after
-// the last one: the start, the game writing its saved variables or its chat log, Sync now or a click in the window,
-// and a stamp that brought something new. Without a sign it is asked every stampQuiet.
+// the last one: the start, the game writing its saved variables or its chat log, and Sync now or a click in the
+// window. Without a sign it is asked every stampQuiet. A change on the site is no sign: it says nothing about this
+// player, and the prices are refreshed every hour for everybody.
 const (
 	livelyFor  = 15 * time.Minute
 	stampQuiet = 60 * time.Second

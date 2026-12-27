@@ -1067,7 +1067,6 @@ func (e *Engine) round() {
 			switch {
 			case !r.textSame:
 				e.stampIdle = 0
-				e.signAt = now() // something happened on the site: more may follow
 			default:
 				if now().Sub(e.stampIdleAt) > stampIdleWithin {
 					e.stampIdle = 0

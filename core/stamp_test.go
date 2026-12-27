@@ -561,8 +561,8 @@ func TestStampTickTellsTheFace(t *testing.T) {
 }
 
 // The stamp is asked every five seconds only while there is a sign of the game or the player: for a quarter of an hour
-// after the start, after the game wrote its saved variables or its chat log, after Sync now or a click in the window,
-// and after a stamp that brought something new. Without a sign it is asked once a minute.
+// after the start, after the game wrote its saved variables or its chat log, and after Sync now or a click in the
+// window. Without a sign it is asked once a minute. What happens on the site is no sign.
 func TestTheStampIsAskedLessOftenWhenNothingHappens(t *testing.T) {
 	s := newFakeSite(t)
 	s.stamp = "A"
@@ -616,9 +616,13 @@ func TestTheStampIsAskedLessOftenWhenNothingHappens(t *testing.T) {
 	quiet("Sync now")
 	e.Touch()
 	quiet("a click in the window")
+	// A change on the site says nothing about this player: the prices are refreshed every hour for everybody, and a
+	// guild mate may sign up while nobody is at this computer. The change is fetched, and that is all.
 	s.set(func() { s.stamp, s.text = "B", "FS1^1800000300^Tamsin\ng^ashen-vale^Ashen Vale^officer^1" })
-	quiet("a stamp that brought something new")
-	// A stamp that brought nothing new is no sign.
+	if n := turns(2 * time.Minute); n > 3 || e.State().Every != 60 || !strings.Contains(dataOf(t, wow), "^officer^1") {
+		t.Fatalf("after a stamp that brought something new: %d asks in two minutes, every %d", n, e.State().Every)
+	}
+	// Nor does a stamp that brought nothing new.
 	s.set(func() { s.stamp = "C" })
 	if n := turns(2 * time.Minute); n > 3 || e.State().Every != 60 {
 		t.Fatalf("after a stamp that brought nothing new: %d asks in two minutes, every %d", n, e.State().Every)
