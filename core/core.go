@@ -4,8 +4,8 @@
 //
 // A WoW addon cannot reach the internet. The companion writes what the site knows (consumable
 // list, teams, planned raids, the loot council) into the addon's folder, where the game reads it at
-// login and at /reload, and it reads what the addon saved (signups, the character report, the master
-// looter's awards) and sends it to the site.
+// login and at /reload, and it reads what the addon saved (signups and the other actions, the character
+// report, the master looter's awards) and sends it to the site.
 package core
 
 import (
@@ -27,7 +27,7 @@ import (
 )
 
 // Version is a variable so a test build can pretend to be an older one (-ldflags "-X ...core.Version=1.0.0").
-var Version = "1.6.0"
+var Version = "1.7.0"
 
 const DefaultServer = "https://forever-logged.jefdev.nl"
 const Interval = 30 * time.Second

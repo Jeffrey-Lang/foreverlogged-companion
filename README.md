@@ -5,7 +5,7 @@ A small desktop app for Windows and macOS that keeps the **ForeverLogged** World
 A WoW addon cannot reach the internet. The companion runs next to the game and does that part:
 
 - **Site to game.** It fetches your guild's consumable list, teams and planned raids and writes them into the addon's folder (`Interface/AddOns/ForeverLogged/CompanionData.lua`). The game reads that file at login and at `/reload`.
-- **Game to site.** It reads what the addon saved in its saved variables (which the game writes at `/reload` and logout) and sends it to the site: the raid signups you made in game (`ForeverLoggedOutbox`), the character report (`ForeverLoggedReport`: what the addon saw on your level-60 guild characters) and, new in 1.4.0, the loot council's awards of a master looter (`ForeverLoggedLoot`).
+- **Game to site.** It reads what the addon saved in its saved variables (which the game writes at `/reload` and logout) and sends it to the site: the raid signups you made in game (`ForeverLoggedOutbox`), the character report (`ForeverLoggedReport`: what the addon saw on your level-60 guild characters), the loot council's awards of a master looter (`ForeverLoggedLoot`, since 1.4.0) and, new in 1.7.0, what you do for the site in the window of addon 3.0 (`ForeverLoggedActions`, see Actions below).
 
 It has a dashboard that shows whether it is in sync, a settings tab, and an icon in the system tray: closing the window keeps it syncing in the background. It starts with your computer, in the background, and keeps itself up to date; both can be turned off in its Settings.
 
@@ -19,14 +19,15 @@ Get the latest version from the [releases page](https://github.com/Jeffrey-Lang/
 ## How it works
 
 1. **Linking.** The companion asks the site for a code and opens the site in your browser. You sign in there and approve the code. The companion then receives a token and stores it in your user settings folder (`companion.json`, readable by your user only). You can unlink it in the app or on your account page on the site.
-2. **Syncing.** Every 30 seconds it sends any new signups, the character report when it changed, and (since 1.4.0) new loot awards, and fetches your data. It rewrites the addon's data file only when something changed.
+2. **Syncing.** Every second it looks whether the game wrote the addon's saved variables, and within a few seconds after a `/reload` or logout it sends what is new: signups, the character report when it changed, loot awards (since 1.4.0) and actions (new in 1.7.0). What the site could not take goes again every 30 seconds. Every 5 seconds it asks the site whether anything changed for your account (`GET /api/companion/stamp`, new in 1.7.0); it fetches your data only when something did, and every 5 minutes regardless. A site that cannot answer that question yet is asked for all your data every 30 seconds, as before 1.7.0. It rewrites the addon's data file only when something changed.
 3. **Reading.** The addon picks the guild of the character you are logged in with and shows your teams and the calendar.
 4. **Loot awards** (new in 1.4.0). Each award goes to the site once per version (`POST /api/companion/loot`). The site answers per award: taken, refused with a reason (for example when the master looter is not your character on the site), or try again later. The companion remembers refused awards in its settings file and sends an unchanged one again only a day later (some refusals are yours to fix, such as claiming the master looter on the site), and then once a day while the site refuses it; it writes the reason into the addon's data file, and the addon shows the award as "Not accepted by the site" on its Loot tab. Once the site has an award, the addon drops it from its saved variables and the companion forgets it. An award the site took that is still in the saved variables a week later goes once more, so the site confirms it again with the next sync.
 
 5. **Real pulls** (new in 1.5.0). When the raid leader marks a real pull in game (the addon's Real pull button or `/fl realpull`), the addon posts a line in raid chat and saves the mark. Every 5 seconds the companion reads what was added to the game's chat log (`Logs/WoWChatLog.txt`; the addon turns chat logging on) and sends a real pull of one of your own characters to the site at once (`POST /api/companion/marks`). The saved mark goes after `/reload` or logout too; the site takes both as the same one. On the site that boss counts its consumables from that try.
 6. **BIS places** (new in 1.6.0). When the site admin sets a BIS place in game, the addon saves it. When the saved variables change, the companion sends the new ones to the site (`POST /api/companion/bis`), once per session. Only the site admin's account may set them; for any other account the site refuses and the companion says so once in its log and stops sending them.
+7. **Actions** (new in 1.7.0). In the window of addon 3.0 you can answer a raid with a spec and a note, plan, change or cancel a raid if you are a raid leader, and change a few account settings: your display name, main and spec, the raid nights you cannot make, the raid bot's reminders, and the request to become a raid leader. The addon saves each of these as an action and the companion sends them to the site (`POST /api/companion/actions`, at most 50 per round). The site answers per action: done, or refused with a reason. The companion writes the answers into the addon's data file, where the addon drops what was answered and shows the reason of a refusal. A site that does not take actions yet leaves them waiting, and the companion says so once in its log. An action the companion cannot read (an addon newer than it may save one) is answered by the companion itself: refused, with the advice to update. The data file also names the companion's version (`ForeverLoggedCompanion`), so the addon knows its actions are read; with an older companion it keeps using the signups of `ForeverLoggedOutbox`.
 
-The companion can read what your account can see of your guilds, sign your own characters up for raids, mark real pulls for them and, for the site admin, set BIS places. Nothing else.
+The companion can read what your account can see of your guilds, sign your own characters up for raids, mark real pulls for them, carry out the actions above with the rights your account has on the site and, for the site admin, set BIS places. Nothing else.
 
 ## Privacy
 
@@ -39,6 +40,7 @@ The companion talks to the ForeverLogged site it is linked to (`https://forever-
 - new in 1.4.0, if you were the master looter of a loot council session: the awards you made (item, winner, answer or reason, time, instance and boss, the votes and who cast them unless your guild votes anonymously, the notes, and the other candidates' answers).
 - new in 1.5.0: the real pulls you mark in game (your character, the time, and whether you cancelled it), only for your characters in guilds where you are an owner or officer on the site.
 - new in 1.6.0, if you are the site admin: the BIS places you set in game (item id, name and quality, spec, place and time).
+- new in 1.7.0: the actions you take in the addon's window: your answer to a raid (character, raid, status, spec and note), a raid you plan, change or cancel (guild, team, title, time, instance and note), and the account settings you change there (display name, main, spec, the nights you cannot raid, the raid bot's reminders on or off, the request to become a raid leader).
 
 The full privacy policy of the site, the addon and this app is at <https://forever-logged.jefdev.nl/privacy>.
 
@@ -58,7 +60,7 @@ wails3 task darwin:package:universal # bin/ForeverLogged.app (on a Mac)
 
 The code:
 
-- `core/` does the work: linking, reading the addon's outbox, talking to the site, writing the data file. `core/loot.go` is the loot council's outbox.
+- `core/` does the work: linking, reading the addon's outbox, talking to the site, writing the data file. `core/loot.go` is the loot council's outbox, `core/actions.go` the actions, `core/watch.go` the look at the saved variables and `core/stamp.go` the site's stamp.
 - `main.go` and `service.go` are the app: window, tray icon, what the window can ask for. `updater.go` and `core/update.go` are the self-update, `autostart_*.go` is starting with the computer.
 - `build/windows/nsis/project.nsi` is the Windows installer.
 - `frontend/` is the window, in plain TypeScript.

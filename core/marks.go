@@ -16,7 +16,8 @@ import (
 // The site knows a copy it already has (the same path at the same time, or the other path's copy of the same press
 // within 10 seconds), so sending one again is harmless.
 
-// MarksEvery is how often the companion looks for real pulls.
+// MarksEvery is how often the companion looks for real pulls and BIS places and asks the site's stamp (tick in
+// watch.go).
 const MarksEvery = 5 * time.Second
 
 // maxMarks is how many real pulls go in one request (the site takes at most 20).
