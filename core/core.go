@@ -409,8 +409,10 @@ type result struct {
 type plan struct {
 	// fetch: fetch the site's text whatever its stamp says (the first round, "Sync now", the round after trouble).
 	fetch bool
-	// busy: the game is writing its saved variables, so this round leaves them alone (watch.go).
-	busy bool
+	// busy: the game is writing its saved variables, so this round leaves them alone (watch.go). looks is how the files
+	// looked when that was judged: the round reads them as long as they still look like that (nil: it looks itself).
+	busy  bool
+	looks map[string]fileLook
 	// stamp is the site's stamp as it answered last, "" when it gave none: then every round fetches, as before 1.7.0.
 	// noStamps: the site said it has no stamps at all, so the round does not ask for one either.
 	stamp    string
@@ -522,7 +524,11 @@ func cycle(c *Config, site *siteText, p plan) (result, error) {
 	if !r.busy {
 		// Every file is read once, for all the readers. When the game was writing meanwhile, or a file could not be
 		// read, nothing of it is used: the round sends nothing and forgets nothing.
-		s, err := readSaved(c.WoW, lookAt(c.WoW))
+		looks := p.looks
+		if looks == nil {
+			looks = lookAt(c.WoW)
+		}
+		s, err := readSaved(c.WoW, looks)
 		if err != nil {
 			r.busy = true
 			if !errors.Is(err, errMoved) {
@@ -627,12 +633,9 @@ type Engine struct {
 	stampNext     time.Time
 	stampFailures int
 	stampPoked    string
-	// The saved variables (watch.go): how the files looked, for the fast loop only (saved), and what it tells the
-	// rounds, with the lock held: whether the game is writing them right now (savedBusy) and how they looked at its
-	// last look (savedLooks; the map is replaced, never changed).
-	saved      savedWatch
-	savedBusy  bool
-	savedLooks map[string]fileLook
+	// saved remembers how the saved variables looked (watch.go). The fast loop and the rounds both look, with the
+	// lock held.
+	saved savedWatch
 	// slowAt is when the fast loop last did its five-second work (tick).
 	slowAt time.Time
 }
@@ -934,15 +937,17 @@ func (e *Engine) round() {
 	}
 	site := e.site
 	// The first round, and one that follows trouble, fetches the site's text whatever the stamp says.
-	p := plan{fetch: e.fetchNext || e.state.Status != "ok", busy: e.savedBusy, stamp: e.stamp, noStamps: e.noStamps}
-	looks := e.savedLooks
+	p := plan{fetch: e.fetchNext || e.state.Status != "ok", stamp: e.stamp, noStamps: e.noStamps}
 	e.fetchNext = false
 	e.mu.Unlock()
-	// The game may have started writing since the fast loop last looked: then too this round leaves the saved
-	// variables alone, and the fast loop asks for a round once they have settled.
-	if !p.busy && looks != nil && !sameLooks(lookAt(cfg.WoW), looks) {
-		p.busy = true
-	}
+	// The round looks at the saved variables itself. When they are not at rest (the game wrote just now and may not be
+	// done), it leaves them alone: the fast loop asks for a round once they have settled, and when that loop is held
+	// up, the next round finds them at rest by its own look.
+	p.looks = lookAt(cfg.WoW)
+	e.mu.Lock()
+	rest, _, _ := e.saved.see(p.looks, now())
+	e.mu.Unlock()
+	p.busy = !rest
 
 	r, err := cycle(&cfg, &site, p)
 

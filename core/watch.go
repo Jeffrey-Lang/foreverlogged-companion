@@ -7,9 +7,9 @@ import "time"
 // a few seconds after the reload instead of at the next 30-second round. The game may still be writing when the change
 // shows (it replaces the file and keeps the old one as .bak), so a change counts only once every file has looked the
 // same for savedSettle. Until then rounds leave the saved variables alone (plan.busy): a file read half looks like an
-// addon that dropped its entries. A round also looks for itself before it reads, and leaves them alone when a file is
-// not as the fast loop last saw it. The real pulls and the BIS places keep their own look at these files (marks.go,
-// bis.go).
+// addon that dropped its entries. A round looks too, before it reads, into the same memory: it does not depend on the
+// fast loop, which may be held up, to find the files at rest. The real pulls and the BIS places keep their own look at
+// these files (marks.go, bis.go).
 
 // WatchEvery is how often the companion looks whether the game wrote its saved variables.
 const WatchEvery = time.Second
@@ -17,32 +17,42 @@ const WatchEvery = time.Second
 // savedSettle is how long the saved variables must have looked the same before they are read.
 const savedSettle = time.Second
 
-// savedWatch remembers how the saved variables files looked. Only the fast loop touches it.
+// savedWatch remembers how the saved variables files looked. The fast loop and the rounds share it.
 type savedWatch struct {
 	looked bool                // false until the first look
 	files  map[string]fileLook // how each file looked at the last look
 	since  time.Time           // since when they have looked like that
-	fresh  bool                // they changed, and no round was asked for it yet
+	fresh  bool                // they changed, and nobody was told yet that they settled
 }
 
-// look takes one look at the saved variables. It answers true once per change: when the files have looked the same for
-// savedSettle after they changed. The first look only notes what is there: the round at the start reads that anyway.
-func (w *savedWatch) look(wow string, now time.Time) bool {
-	cur := lookAt(wow)
+// see takes in how the files look now. It answers whether they are at rest (rest): the same as at an earlier look,
+// and for savedSettle when they changed. That they settled after a change is told once (settled), and so is the
+// change itself (changed). At the first look nothing is known of a write, so the files count as at rest: the round at
+// the start reads them.
+func (w *savedWatch) see(looks map[string]fileLook, now time.Time) (rest, settled, changed bool) {
 	switch {
 	case !w.looked:
-		w.looked, w.files, w.since = true, cur, now
-	case !sameLooks(cur, w.files):
-		w.files, w.since, w.fresh = cur, now, true
-	case w.fresh && now.Sub(w.since) >= savedSettle:
-		w.fresh = false
-		return true
+		w.looked, w.files, w.since = true, looks, now
+		return true, false, false
+	case !sameLooks(looks, w.files):
+		w.files, w.since, w.fresh = looks, now, true
+		return false, false, true
+	case !w.fresh:
+		return true, false, false
+	case now.Sub(w.since) < savedSettle:
+		return false, false, false
 	}
-	return false
+	w.fresh = false
+	return true, true, false
 }
 
-// watchTick is the fast loop's look at the saved variables: it tells the rounds whether the game is writing them, and
-// asks for a round once a change has settled.
+// look takes one look at the saved variables for see, and answers whether they settled.
+func (w *savedWatch) look(wow string, now time.Time) bool {
+	_, settled, _ := w.see(lookAt(wow), now)
+	return settled
+}
+
+// watchTick is the fast loop's look at the saved variables: it asks for a round once a change has settled.
 func (e *Engine) watchTick(now time.Time) {
 	e.mu.Lock()
 	wow, token := e.cfg.WoW, e.cfg.Token
@@ -50,9 +60,9 @@ func (e *Engine) watchTick(now time.Time) {
 	if wow == "" || token == "" {
 		return
 	}
-	settled := e.saved.look(wow, now)
+	looks := lookAt(wow)
 	e.mu.Lock()
-	e.savedBusy, e.savedLooks = e.saved.fresh, e.saved.files
+	_, settled, _ := e.saved.see(looks, now)
 	e.mu.Unlock()
 	if settled {
 		e.poke()

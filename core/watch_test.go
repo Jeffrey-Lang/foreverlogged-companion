@@ -91,21 +91,75 @@ func TestSavedWatchStartsOverWhileTheGameKeepsWriting(t *testing.T) {
 	}
 }
 
+// A rewrite of the same size is a change too: the time of writing differs.
+func TestSavedWatchSeesARewriteOfTheSameSize(t *testing.T) {
+	wow := t.TempDir()
+	written := time.Date(2026, 12, 27, 20, 0, 0, 0, time.UTC)
+	gameWrites(t, wow, "A", actionsFile("a1^account.remind^1798300000^ashen-vale^1"), written)
+	var w savedWatch
+	w.look(wow, watchNow)
+	gameWrites(t, wow, "A", actionsFile("a2^account.remind^1798300060^ashen-vale^0"), written.Add(time.Minute))
+	if w.look(wow, watchNow.Add(time.Second)) || !w.fresh {
+		t.Fatal("a rewrite of the same size did not show")
+	}
+	if !w.look(wow, watchNow.Add(2*time.Second)) {
+		t.Fatal("a rewrite of the same size did not count a second later")
+	}
+}
+
+// see is the look that the fast loop and a round share: whoever looks says how the files look now, and hears whether
+// they are at rest.
+func TestSavedWatchSee(t *testing.T) {
+	written := time.Date(2026, 12, 27, 20, 0, 0, 0, time.UTC)
+	before := map[string]fileLook{"A": {mod: written, size: 10}}
+	after := map[string]fileLook{"A": {mod: written.Add(time.Hour), size: 10}}
+	var w savedWatch
+	// At the first look nothing is known of a write: the files count as at rest, so the round at the start reads.
+	if rest, settled, changed := w.see(before, watchNow); !rest || settled || changed {
+		t.Fatalf("the first look: rest %v, settled %v, changed %v", rest, settled, changed)
+	}
+	if rest, settled, changed := w.see(before, watchNow.Add(time.Millisecond)); !rest || settled || changed {
+		t.Fatalf("a moment later, nothing changed: rest %v, settled %v, changed %v", rest, settled, changed)
+	}
+	// The game wrote: not at rest until a second went by without another change.
+	if rest, settled, changed := w.see(after, watchNow.Add(10*time.Second)); rest || settled || !changed {
+		t.Fatalf("a change: rest %v, settled %v, changed %v", rest, settled, changed)
+	}
+	if rest, settled, changed := w.see(after, watchNow.Add(10*time.Second+savedSettle-time.Millisecond)); rest || settled || changed {
+		t.Fatalf("not yet a second: rest %v, settled %v, changed %v", rest, settled, changed)
+	}
+	// At rest again. That it settled is told once, to whoever looks first.
+	if rest, settled, changed := w.see(after, watchNow.Add(10*time.Second+savedSettle)); !rest || !settled || changed {
+		t.Fatalf("a second later: rest %v, settled %v, changed %v", rest, settled, changed)
+	}
+	if rest, settled, _ := w.see(after, watchNow.Add(12*time.Second)); !rest || settled {
+		t.Fatalf("the look after that: rest %v, settled %v", rest, settled)
+	}
+}
+
+// later sets the companion's clock to d after watchNow and returns that time: in a test with rounds and turns of the
+// fast loop, both tell the same time.
+func later(clock *time.Time, d time.Duration) time.Time {
+	*clock = watchNow.Add(d)
+	return *clock
+}
+
 func TestWatchTickSendsWhatTheGameWroteWithinSeconds(t *testing.T) {
 	s := newFakeSite(t)
 	s.stamp = "A"
+	clock := setClock(t, watchNow)
 	e, wow := siteEngine(t, s.URL)
 	written := time.Date(2026, 12, 27, 20, 0, 0, 0, time.UTC)
 	gameWrites(t, wow, "A", actionsFile(), written)
 	e.round() // the round at the start
 	e.watchTick(watchNow)
-	if poked(e) || e.savedBusy {
+	if poked(e) || e.saved.fresh {
 		t.Fatal("the first look asked for a round")
 	}
 	// The player signs up in game and reloads: the game writes the saved variables.
 	gameWrites(t, wow, "A", actionsFile(signup("a1")), written.Add(time.Hour))
-	e.watchTick(watchNow.Add(time.Second))
-	if poked(e) || !e.savedBusy {
+	e.watchTick(later(clock, time.Second))
+	if poked(e) || !e.saved.fresh {
 		t.Fatal("the change was acted on before the file settled")
 	}
 	// A round that comes by while the game may still be writing leaves the saved variables alone.
@@ -114,8 +168,8 @@ func TestWatchTickSendsWhatTheGameWroteWithinSeconds(t *testing.T) {
 		t.Fatalf("a round read the saved variables while they were being written: %s", s.asked())
 	}
 	// A second later the file still looks the same: a round is asked for, and it sends the signup.
-	e.watchTick(watchNow.Add(2 * time.Second))
-	if !poked(e) || e.savedBusy {
+	e.watchTick(later(clock, 2*time.Second))
+	if !poked(e) || e.saved.fresh {
 		t.Fatal("no round was asked for once the file settled")
 	}
 	e.round()
@@ -125,7 +179,7 @@ func TestWatchTickSendsWhatTheGameWroteWithinSeconds(t *testing.T) {
 	if !strings.Contains(dataOf(t, wow), "ForeverLoggedAcks = \"a1\"") || hasLog(e, "Sent 1 change made in game to the site.") != 1 {
 		t.Fatalf("log %v", logTexts(e))
 	}
-	e.watchTick(watchNow.Add(3 * time.Second))
+	e.watchTick(later(clock, 3*time.Second))
 	if poked(e) {
 		t.Fatal("a second round was asked for the same change")
 	}
@@ -135,6 +189,7 @@ func TestWatchTickSendsWhatTheGameWroteWithinSeconds(t *testing.T) {
 // everything again. While the game writes, a round does not look.
 func TestARoundKeepsItsAcksWhileTheGameWrites(t *testing.T) {
 	s := newFakeSite(t)
+	clock := setClock(t, watchNow)
 	e, wow := siteEngine(t, s.URL)
 	written := time.Date(2026, 12, 27, 20, 0, 0, 0, time.UTC)
 	gameWrites(t, wow, "A", actionsFile(signup("a1")), written)
@@ -145,15 +200,15 @@ func TestARoundKeepsItsAcksWhileTheGameWrites(t *testing.T) {
 	}
 	// The game starts writing the file again: for a moment it holds only its beginning.
 	gameWrites(t, wow, "A", "ForeverLoggedDB = {\r\n", written.Add(time.Hour))
-	e.watchTick(watchNow.Add(time.Second))
+	e.watchTick(later(clock, time.Second))
 	e.round()
 	if len(e.cfg.Acked) != 1 || !strings.Contains(dataOf(t, wow), "ForeverLoggedAcks = \"a1\"") {
 		t.Fatalf("the ack was forgotten: %v", e.cfg.Acked)
 	}
 	// The whole file is there, with the action still in it: nothing goes again.
 	gameWrites(t, wow, "A", actionsFile(signup("a1")), written.Add(time.Hour))
-	e.watchTick(watchNow.Add(2 * time.Second))
-	e.watchTick(watchNow.Add(3 * time.Second))
+	e.watchTick(later(clock, 2*time.Second))
+	e.watchTick(later(clock, 3*time.Second))
 	if !poked(e) {
 		t.Fatal("no round was asked for once the file settled")
 	}
@@ -163,10 +218,11 @@ func TestARoundKeepsItsAcksWhileTheGameWrites(t *testing.T) {
 	}
 }
 
-// The fast loop looks once a second. A round that comes by in between looks for itself first: when a file is not as the
-// fast loop last saw it, the game wrote just now and may not be done.
-func TestARoundDoesNotReadWhatTheFastLoopHasNotSeenYet(t *testing.T) {
+// The fast loop looks once a second. A round that comes by in between looks for itself first: when a file is not as it
+// was at the look before, the game wrote just now and may not be done.
+func TestARoundDoesNotReadWhatWasWrittenJustNow(t *testing.T) {
 	s := newFakeSite(t)
+	clock := setClock(t, watchNow)
 	e, wow := siteEngine(t, s.URL)
 	written := time.Date(2026, 12, 27, 20, 0, 0, 0, time.UTC)
 	gameWrites(t, wow, "A", actionsFile(), written)
@@ -177,8 +233,8 @@ func TestARoundDoesNotReadWhatTheFastLoopHasNotSeenYet(t *testing.T) {
 	if s.hits(actionsPath) != 0 {
 		t.Fatalf("a round read a file the game had only just written: %s", s.asked())
 	}
-	e.watchTick(watchNow.Add(time.Second))
-	e.watchTick(watchNow.Add(2 * time.Second))
+	// The fast loop finds the file as the round saw it, a second later: it asks for the round that sends.
+	e.watchTick(later(clock, time.Second))
 	if !poked(e) {
 		t.Fatal("no round was asked for once the file settled")
 	}
@@ -188,21 +244,46 @@ func TestARoundDoesNotReadWhatTheFastLoopHasNotSeenYet(t *testing.T) {
 	}
 }
 
+// The fast loop may be waiting on something, such as a request that hangs. A round does not need it: once it has seen
+// the files the same for a second itself, it reads them.
+func TestARoundReadsWithoutTheFastLoop(t *testing.T) {
+	s := newFakeSite(t)
+	s.stamp = "A"
+	clock := setClock(t, watchNow)
+	e, wow := siteEngine(t, s.URL)
+	written := time.Date(2026, 12, 27, 20, 0, 0, 0, time.UTC)
+	gameWrites(t, wow, "A", actionsFile(), written)
+	e.round()
+	e.watchTick(watchNow) // the fast loop's last look
+	gameWrites(t, wow, "A", actionsFile(signup("a1")), written.Add(time.Hour))
+	later(clock, 30*time.Second)
+	e.round() // the first round that sees the change: the game may still be writing
+	if s.hits(actionsPath) != 0 {
+		t.Fatalf("the first round after the change read the file: %s", s.asked())
+	}
+	later(clock, 60*time.Second)
+	e.round() // the same look half a minute later
+	if s.hits(actionsPath) != 1 {
+		t.Fatalf("the round did not read without the fast loop: %s", s.asked())
+	}
+}
+
 // Trouble with a whole request is logged once. A round that left the saved variables alone says nothing about it, so
 // the round after it does not log the same trouble again.
 func TestARoundThatLeftTheSavedVariablesAloneKeepsWhatWasSaid(t *testing.T) {
 	s := newFakeSite(t)
 	s.status[actionsPath] = 404
 	s.status["/api/companion/loot"] = 400
+	clock := setClock(t, watchNow)
 	e, wow := siteEngine(t, s.URL)
 	written := time.Date(2026, 12, 27, 20, 0, 0, 0, time.UTC)
 	gameWrites(t, wow, "A", actionsFile(signup("a1"))+lootFile(award(1, 1)), written)
 	e.round()
 	e.watchTick(watchNow)
 	gameWrites(t, wow, "A", actionsFile(signup("a1"), signup("a2"))+lootFile(award(1, 1)), written.Add(time.Hour))
-	e.watchTick(watchNow.Add(time.Second))
+	e.watchTick(later(clock, time.Second))
 	e.round() // the game is writing: this round leaves the saved variables alone
-	e.watchTick(watchNow.Add(2 * time.Second))
+	e.watchTick(later(clock, 2*time.Second))
 	e.round()
 	if s.hits(actionsPath) != 2 || s.hits("/api/companion/loot") != 2 {
 		t.Fatalf("asked %q", s.asked())
@@ -220,6 +301,7 @@ func TestARoundThatLeftTheSavedVariablesAloneKeepsWhatWasSaid(t *testing.T) {
 func TestTickLooksEverySecondAndDoesTheRestEveryFive(t *testing.T) {
 	s := newFakeSite(t)
 	s.stamp = "A"
+	clock := setClock(t, watchNow)
 	e, wow := siteEngine(t, s.URL)
 	written := time.Date(2026, 12, 27, 20, 0, 0, 0, time.UTC)
 	gameWrites(t, wow, "A", actionsFile(), written)
@@ -230,17 +312,17 @@ func TestTickLooksEverySecondAndDoesTheRestEveryFive(t *testing.T) {
 		t.Fatalf("the first turn did not ask the stamp: %s", s.asked())
 	}
 	gameWrites(t, wow, "A", actionsFile(signup("a1")), written.Add(time.Hour))
-	e.tick(watchNow.Add(1 * time.Second))
-	e.tick(watchNow.Add(2 * time.Second))
+	e.tick(later(clock, 1*time.Second))
+	e.tick(later(clock, 2*time.Second))
 	if !poked(e) {
 		t.Fatal("the saved variables are not looked at every second")
 	}
-	e.tick(watchNow.Add(3 * time.Second))
-	e.tick(watchNow.Add(4 * time.Second))
+	e.tick(later(clock, 3*time.Second))
+	e.tick(later(clock, 4*time.Second))
 	if s.hits(stampPath) != asks+1 {
 		t.Fatalf("the stamp was asked within five seconds: %s", s.asked())
 	}
-	e.tick(watchNow.Add(5 * time.Second))
+	e.tick(later(clock, 5*time.Second))
 	if s.hits(stampPath) != asks+2 {
 		t.Fatalf("the stamp was not asked after five seconds: %s", s.asked())
 	}

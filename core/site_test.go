@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 const (
@@ -202,6 +203,15 @@ func dataOf(t *testing.T, wow string) string {
 		t.Fatal(err)
 	}
 	return string(b)
+}
+
+// settle lets the engine find the saved variables changed and, a second later, at rest, as the fast loop does: the
+// round after it reads them. The test's clock (setClock) moves that second on.
+func settle(e *Engine, clock *time.Time) {
+	e.watchTick(*clock)
+	*clock = clock.Add(savedSettle)
+	e.watchTick(*clock)
+	poked(e)
 }
 
 // poked tells whether a round was asked for since the last call.

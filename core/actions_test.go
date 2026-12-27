@@ -365,6 +365,7 @@ func TestRoundUnlinksWhenTheSiteRefusesTheTokenForActions(t *testing.T) {
 func TestRoundLogsActionsAndSaysOnceThatTheSiteCannotTakeThem(t *testing.T) {
 	s := newFakeSite(t)
 	s.status[actionsPath] = 404
+	clock := setClock(t, stampNow)
 	e, wow := siteEngine(t, s.URL)
 	writeSaved(t, wow, "A", actionsFile(signup("a1"), signup("a2"), signup("a3")))
 	for i := 0; i < 3; i++ {
@@ -389,12 +390,14 @@ func TestRoundLogsActionsAndSaysOnceThatTheSiteCannotTakeThem(t *testing.T) {
 	// One action is "1 change". One the companion cannot read is said too, once, however long the addon keeps it.
 	unread := "A change made in game was not saved: The companion could not read this change. Update the add-on and the companion."
 	writeSaved(t, wow, "A", actionsFile(signup("a4"), "a9^signup"))
+	settle(e, clock)
 	e.round()
 	if hasLog(e, "Sent 1 change made in game to the site.") != 1 || hasLog(e, unread) != 1 {
 		t.Fatalf("log %v", logTexts(e))
 	}
 	// The same trouble with the site later is said again.
 	writeSaved(t, wow, "A", actionsFile(signup("a5"), "a9^signup"))
+	settle(e, clock)
 	s.set(func() { s.status[actionsPath] = 404 })
 	e.round()
 	e.round()
