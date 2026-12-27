@@ -972,7 +972,9 @@ func (e *Engine) round() {
 		e.cfg.LootSent, e.cfg.LootRefused = cfg.LootSent, cfg.LootRefused
 		e.cfg.ActionMissed = cfg.ActionMissed
 		e.site = site
-		if r.stampAsked {
+		// The round's own stamp is from before its fetch. When the fast loop heard another one meanwhile, that one is
+		// newer and stays.
+		if r.stampAsked && e.stamp == p.stamp {
 			e.stamp, e.noStamps = r.stamp, r.noStamps
 		}
 		if r.acted > 0 {

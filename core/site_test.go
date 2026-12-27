@@ -35,6 +35,8 @@ type fakeSite struct {
 	heavy  map[string]bool   // an action id that makes a request too big for it: it answers 413
 	status map[string]int    // a path that answers this status instead
 	raw    map[string]string // a path that answers 200 with this body instead
+	// during, when set, runs while a request is under way, before the site answers it: what happens meanwhile.
+	during func(path string)
 }
 
 func newFakeSite(t *testing.T) *fakeSite {
@@ -46,9 +48,15 @@ func newFakeSite(t *testing.T) *fakeSite {
 	}
 	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
+		path := r.URL.Path
+		s.mu.Lock()
+		during := s.during
+		s.mu.Unlock()
+		if during != nil {
+			during(path)
+		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		path := r.URL.Path
 		s.order = append(s.order, path)
 		s.bodies[path] = append(s.bodies[path], string(body))
 		w.Header().Set("Content-Type", "application/json")

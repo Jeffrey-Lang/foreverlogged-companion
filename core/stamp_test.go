@@ -236,6 +236,41 @@ func TestStampTickBacksOffAfterThreeFailures(t *testing.T) {
 	}
 }
 
+// While a round fetches the text, the fast loop may hear a newer stamp. The round does not put the one it asked
+// before the fetch back over it: the change behind the newer stamp would wait for the next full fetch.
+func TestRoundKeepsANewerStampOfTheFastLoop(t *testing.T) {
+	s := newFakeSite(t)
+	s.stamp = "A"
+	e, _ := siteEngine(t, s.URL)
+	e.round() // the text, with stamp A
+	armed := true
+	s.set(func() {
+		s.during = func(path string) {
+			if path != syncPath || !armed {
+				return
+			}
+			armed = false
+			// The text is on its way. The site changes, and the fast loop asks the stamp.
+			s.set(func() { s.stamp = "B" })
+			e.stampTick(stampNow.Add(5 * time.Second))
+		}
+	})
+	e.SyncNow()
+	poked(e)
+	e.round()
+	if e.stamp != "B" || e.site.stamp != "A" {
+		t.Fatalf("after the round: stamp %q (want the fast loop's B), the text's stamp %q", e.stamp, e.site.stamp)
+	}
+	// The round the fast loop asked for fetches what changed.
+	if !poked(e) {
+		t.Fatal("the fast loop asked for no round")
+	}
+	e.round()
+	if e.site.stamp != "B" || s.hits(syncPath) != 3 {
+		t.Fatalf("the text's stamp %q after %d fetches", e.site.stamp, s.hits(syncPath))
+	}
+}
+
 func TestSyncNowFetchesWhateverTheStampSays(t *testing.T) {
 	s := newFakeSite(t)
 	s.stamp = "A"
