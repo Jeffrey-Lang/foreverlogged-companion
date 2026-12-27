@@ -10,6 +10,7 @@ package core
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -180,6 +181,11 @@ func findWoW() string {
 // Talking to the site
 
 func call(method, url, token string, body any, out any) (int, error) {
+	return callWithin(0, method, url, token, body, out)
+}
+
+// callWithin is call with its own limit on how long the site may take; 0 leaves it to the client's.
+func callWithin(limit time.Duration, method, url, token string, body any, out any) (int, error) {
 	var r io.Reader
 	if body != nil {
 		b, _ := json.Marshal(body)
@@ -188,6 +194,11 @@ func call(method, url, token string, body any, out any) (int, error) {
 	req, err := http.NewRequest(method, url, r)
 	if err != nil {
 		return 0, err
+	}
+	if limit > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), limit)
+		defer cancel()
+		req = req.WithContext(ctx)
 	}
 	req.Header.Set("User-Agent", "ForeverLogged-Companion/"+Version)
 	if body != nil {
@@ -401,11 +412,10 @@ type result struct {
 	busy   bool
 	unread string
 	// fetched: this round fetched the site's text. When it asked the site's stamp first (stampAsked): what the site
-	// answered ("" for none) and whether it has no stamps at all.
+	// answered ("" for none).
 	fetched    bool
 	stampAsked bool
 	stamp      string
-	noStamps   bool
 }
 
 // plan is what the engine asks of one round.
@@ -417,7 +427,8 @@ type plan struct {
 	busy  bool
 	looks map[string]fileLook
 	// stamp is the site's stamp as it answered last, "" when it gave none: then every round fetches, as before 1.7.0.
-	// noStamps: the site said it has no stamps at all, so the round does not ask for one either.
+	// noStamps: the last ask gave no stamp (the site has none, or it failed), so the round does not ask for one
+	// either: the fast loop asks again when its wait is over.
 	stamp    string
 	noStamps bool
 }
@@ -552,9 +563,8 @@ func cycle(c *Config, site *siteText, p plan) (result, error) {
 		// The stamp is asked before the text: a change during the fetch then shows as another stamp.
 		stamp := ""
 		if !p.noStamps {
-			var status int
-			stamp, status = getStamp(c.Server, c.Token)
-			r.stampAsked, r.stamp, r.noStamps = true, stamp, status == 404
+			stamp, _ = getStamp(c.Server, c.Token)
+			r.stampAsked, r.stamp = true, stamp
 		}
 		var sync struct{ Text string }
 		status, err := call("GET", c.Server+"/api/companion/sync", c.Token, nil, &sync)
@@ -629,7 +639,7 @@ type Engine struct {
 	// unreadRounds is how many rounds in a row could not read a saved variables file: when it lasts, the player hears it.
 	unreadRounds int
 	// What the site said last (stamp.go), read and written with the lock held: its text with the stamp it was fetched
-	// with (site), its stamp as it answered last ("" when it gave none; stamp), that it has no stamps at all
+	// with (site), its stamp as it answered last ("" when it gave none; stamp), that the last ask gave none
 	// (noStamps), and that the next round fetches the text whatever the stamp says (fetchNext).
 	site      siteText
 	stamp     string
@@ -975,7 +985,7 @@ func (e *Engine) round() {
 		// The round's own stamp is from before its fetch. When the fast loop heard another one meanwhile, that one is
 		// newer and stays.
 		if r.stampAsked && e.stamp == p.stamp {
-			e.stamp, e.noStamps = r.stamp, r.noStamps
+			e.stamp, e.noStamps = r.stamp, r.stamp == ""
 		}
 		if r.acted > 0 {
 			e.log("ok", fmt.Sprintf("Sent %d change%s made in game to the site.", r.acted, map[bool]string{true: "", false: "s"}[r.acted == 1]))

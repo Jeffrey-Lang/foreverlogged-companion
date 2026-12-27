@@ -28,7 +28,7 @@ func TestCycleFetchesTheTextOnlyWhenItIsNeeded(t *testing.T) {
 	var site siteText
 	// The first round fetches, and asks the stamp first: a change during the fetch then shows as another stamp.
 	r, err := cycle(&c, &site, plan{})
-	if err != nil || !r.fetched || !r.stampAsked || r.stamp != "A" || r.noStamps || site.stamp != "A" || !site.at.Equal(stampNow) || s.asked() != "stamp sync" {
+	if err != nil || !r.fetched || !r.stampAsked || r.stamp != "A" || site.stamp != "A" || !site.at.Equal(stampNow) || s.asked() != "stamp sync" {
 		t.Fatalf("first round: %+v, %v, site %+v, asked %q", r, err, site, s.asked())
 	}
 	// The same stamp: nothing is asked. The round still knows the account, and the file is as it should be.
@@ -104,10 +104,10 @@ func TestCycleOnASiteWithoutStamps(t *testing.T) {
 	c := Config{Server: s.URL, Token: "flc_x", WoW: wow, Errors: map[string]string{}}
 	var site siteText
 	r, err := cycle(&c, &site, plan{})
-	if err != nil || !r.fetched || !r.stampAsked || !r.noStamps || r.stamp != "" || site.stamp != "" {
+	if err != nil || !r.fetched || !r.stampAsked || r.stamp != "" || site.stamp != "" {
 		t.Fatalf("first round: %+v, %v", r, err)
 	}
-	// Told that the site has none, a round fetches every time, as before 1.7.0, and does not ask for the stamp.
+	// Told that the last ask gave no stamp, a round fetches every time, as before 1.7.0, and does not ask for it.
 	for i := 0; i < 2; i++ {
 		if r, err := cycle(&c, &site, plan{noStamps: true}); err != nil || !r.fetched || r.stampAsked {
 			t.Fatalf("round %d: %+v, %v", i, r, err)
@@ -119,7 +119,7 @@ func TestCycleOnASiteWithoutStamps(t *testing.T) {
 	// A stamp that could not be asked (the site hiccups) is no stamp: the text is fetched and nothing is remembered.
 	s.set(func() { s.stamp, s.status[stampPath] = "A", 500 })
 	r, err = cycle(&c, &site, plan{})
-	if err != nil || !r.fetched || !r.stampAsked || r.noStamps || r.stamp != "" || site.stamp != "" {
+	if err != nil || !r.fetched || !r.stampAsked || r.stamp != "" || site.stamp != "" {
 		t.Fatalf("a failed ask: %+v, %v", r, err)
 	}
 }
@@ -207,32 +207,82 @@ func TestStampTickOnASiteWithoutStamps(t *testing.T) {
 	}
 }
 
-func TestStampTickBacksOffAfterThreeFailures(t *testing.T) {
+// stampTicks takes a turn of the fast loop's stamp part every MarksEvery, from the first moment up to and including
+// the last (both counted from stampNow).
+func stampTicks(e *Engine, first, last time.Duration) {
+	for d := first; d <= last; d += MarksEvery {
+		e.stampTick(stampNow.Add(d))
+	}
+}
+
+// When the stamp cannot be asked, the companion is back at what 1.6.0 did: a round every 30 seconds that fetches the
+// text. The stamp itself is asked again after 1, 2 and then every 5 minutes, and a round does not ask it either.
+func TestStampTickWaitsLongerAfterEveryFailure(t *testing.T) {
 	s := newFakeSite(t)
 	s.stamp = "A"
 	e, _ := siteEngine(t, s.URL)
 	e.round()
 	s.set(func() { s.status[stampPath] = 500 })
-	for i := 1; i <= 4; i++ {
-		e.stampTick(stampNow.Add(time.Duration(i) * MarksEvery))
+	stampTicks(e, 5*time.Second, 60*time.Second)
+	if s.hits(stampPath) != 2 || e.stamp != "" || !e.noStamps {
+		t.Fatalf("the first minute: %d asks, stamp %q, noStamps %v", s.hits(stampPath), e.stamp, e.noStamps)
 	}
-	if s.hits(stampPath) != 1+backoffAfter || e.stamp != "" || e.noStamps {
-		t.Fatalf("%d asks, stamp %q", s.hits(stampPath), e.stamp)
-	}
-	// Without a stamp the rounds fetch the text again, as before 1.7.0.
+	// Without a stamp the rounds fetch the text, and leave the stamp to the fast loop.
 	e.round()
-	if s.hits(syncPath) != 2 {
-		t.Fatalf("%d fetches", s.hits(syncPath))
+	e.round()
+	if s.hits(syncPath) != 3 || s.hits(stampPath) != 2 {
+		t.Fatalf("two rounds without a stamp: asked %q", s.asked())
 	}
-	asks := s.hits(stampPath)
-	e.stampTick(stampNow.Add(3*MarksEvery + backoffFor - time.Second))
-	if s.hits(stampPath) != asks {
-		t.Fatal("asked during the back-off")
+	stampTicks(e, 65*time.Second, 65*time.Second) // a minute after the first failure
+	if s.hits(stampPath) != 3 {
+		t.Fatalf("a minute later: %d asks", s.hits(stampPath))
 	}
+	stampTicks(e, 70*time.Second, 180*time.Second) // two minutes after the second
+	if s.hits(stampPath) != 3 {
+		t.Fatalf("within two minutes: %d asks", s.hits(stampPath))
+	}
+	stampTicks(e, 185*time.Second, 185*time.Second)
+	if s.hits(stampPath) != 4 {
+		t.Fatalf("two minutes later: %d asks", s.hits(stampPath))
+	}
+	stampTicks(e, 190*time.Second, 480*time.Second) // five minutes after the third, and after every one that follows
+	if s.hits(stampPath) != 4 {
+		t.Fatalf("within five minutes: %d asks", s.hits(stampPath))
+	}
+	stampTicks(e, 485*time.Second, 780*time.Second)
+	if s.hits(stampPath) != 5 {
+		t.Fatalf("five minutes later: %d asks", s.hits(stampPath))
+	}
+	// The first answer ends it: the stamp is asked every five seconds again.
 	s.set(func() { delete(s.status, stampPath) })
-	e.stampTick(stampNow.Add(3*MarksEvery + backoffFor))
-	if s.hits(stampPath) != asks+1 || e.stamp != "A" {
-		t.Fatalf("not asked after the back-off: %d asks, stamp %q", s.hits(stampPath), e.stamp)
+	stampTicks(e, 785*time.Second, 795*time.Second)
+	if s.hits(stampPath) != 8 || e.stamp != "A" || e.noStamps {
+		t.Fatalf("after the first answer: %d asks, stamp %q, noStamps %v", s.hits(stampPath), e.stamp, e.noStamps)
+	}
+	// And the next failure starts at a minute again.
+	s.set(func() { s.status[stampPath] = 500 })
+	stampTicks(e, 800*time.Second, 855*time.Second)
+	if s.hits(stampPath) != 9 {
+		t.Fatalf("a new failure: %d asks", s.hits(stampPath))
+	}
+}
+
+// A stamp route that hangs must not hold the fast loop, which also looks at the saved variables: the ask has its own
+// limit, shorter than that of the other requests.
+func TestStampAskHasItsOwnTimeLimit(t *testing.T) {
+	defer func(old time.Duration) { stampTimeout = old }(stampTimeout)
+	stampTimeout = 50 * time.Millisecond
+	s := newFakeSite(t)
+	s.stamp = "A"
+	s.during = func(path string) {
+		if path == stampPath {
+			time.Sleep(400 * time.Millisecond)
+		}
+	}
+	start := time.Now()
+	stamp, status := getStamp(s.URL, "flc_x")
+	if took := time.Since(start); stamp != "" || status != 0 || took > 300*time.Millisecond {
+		t.Fatalf("getStamp = %q, %d after %v; want no stamp within the limit", stamp, status, took)
 	}
 }
 
