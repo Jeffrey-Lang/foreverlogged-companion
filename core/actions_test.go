@@ -361,3 +361,44 @@ func TestRoundUnlinksWhenTheSiteRefusesTheTokenForActions(t *testing.T) {
 		t.Fatalf("the round stops there: %s", s.asked())
 	}
 }
+
+func TestRoundLogsActionsAndSaysOnceThatTheSiteCannotTakeThem(t *testing.T) {
+	s := newFakeSite(t)
+	s.status[actionsPath] = 404
+	e, wow := siteEngine(t, s.URL)
+	writeSaved(t, wow, "A", actionsFile(signup("a1"), signup("a2"), signup("a3")))
+	for i := 0; i < 3; i++ {
+		e.round()
+	}
+	waiting := "Changes made in game are waiting: this site cannot take them yet."
+	if s.hits(actionsPath) != 3 || hasLog(e, waiting) != 1 {
+		t.Fatalf("%d requests, log %v", s.hits(actionsPath), logTexts(e))
+	}
+	if st := e.State(); st.Status != "ok" || len(e.cfg.Acked) != 0 {
+		t.Fatalf("the round goes on and the actions wait: status %q, acked %v", st.Status, e.cfg.Acked)
+	}
+	// The site got the route: they go, and a refusal is said with what it was.
+	s.set(func() { delete(s.status, actionsPath); s.refuse["a2"] = "That raid has already started." })
+	e.round()
+	if hasLog(e, "Sent 2 changes made in game to the site.") != 1 || hasLog(e, "A signup was not saved: That raid has already started.") != 1 {
+		t.Fatalf("log %v", logTexts(e))
+	}
+	if saved := loadConfig(); len(saved.Acked) != 3 || saved.Errors["a2"] == "" {
+		t.Fatalf("companion.json: acked %v, errors %v", saved.Acked, saved.Errors)
+	}
+	// One action is "1 change". One the companion cannot read is said too, once, however long the addon keeps it.
+	unread := "A change made in game was not saved: The companion could not read this change. Update the add-on and the companion."
+	writeSaved(t, wow, "A", actionsFile(signup("a4"), "a9^signup"))
+	e.round()
+	if hasLog(e, "Sent 1 change made in game to the site.") != 1 || hasLog(e, unread) != 1 {
+		t.Fatalf("log %v", logTexts(e))
+	}
+	// The same trouble with the site later is said again.
+	writeSaved(t, wow, "A", actionsFile(signup("a5"), "a9^signup"))
+	s.set(func() { s.status[actionsPath] = 404 })
+	e.round()
+	e.round()
+	if hasLog(e, waiting) != 2 || hasLog(e, unread) != 1 {
+		t.Fatalf("log %v", logTexts(e))
+	}
+}

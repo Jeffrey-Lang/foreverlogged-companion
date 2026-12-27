@@ -602,6 +602,9 @@ type Engine struct {
 	bisFailures int
 	bisNext     time.Time
 	bisSize     int
+	// actionsTrouble is the last problem with the actions request as a whole (actions.go), so the same one is logged
+	// once.
+	actionsTrouble string
 	// What the site said last (stamp.go), read and written with the lock held: its text with the stamp it was fetched
 	// with (site), its stamp as it answered last ("" when it gave none; stamp), that it has no stamps at all
 	// (noStamps), and that the next round fetches the text whatever the stamp says (fetchNext).
@@ -931,6 +934,17 @@ func (e *Engine) round() {
 		if r.stampAsked {
 			e.stamp, e.noStamps = r.stamp, r.noStamps
 		}
+		if r.acted > 0 {
+			e.log("ok", fmt.Sprintf("Sent %d change%s made in game to the site.", r.acted, map[bool]string{true: "", false: "s"}[r.acted == 1]))
+		}
+		for _, msg := range r.actionNotes {
+			e.log("warn", msg)
+		}
+		// Trouble with the request as a whole is noted when it changes, not every round.
+		if r.actionTrouble != "" && r.actionTrouble != e.actionsTrouble {
+			e.log("warn", r.actionTrouble)
+		}
+		e.actionsTrouble = r.actionTrouble
 		if r.reported > 0 {
 			e.log("ok", fmt.Sprintf("Sent %d character%s to the site.", r.reported, map[bool]string{true: "", false: "s"}[r.reported == 1]))
 		}
