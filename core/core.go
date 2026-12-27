@@ -637,6 +637,9 @@ type Engine struct {
 	OpenURL func(url string)
 	wake    chan struct{}
 	linking chan struct{} // closed to stop the link that is waiting
+	// stop is closed by Stop to end Run.
+	stop     chan struct{}
+	stopOnce sync.Once
 	// lootTrouble is the last problem with the loot upload as a whole, so the same one is logged once.
 	lootTrouble string
 	// Real pulls (marks.go), only touched by the goroutine Run starts: how far the chat log was read, what is still to
@@ -699,7 +702,7 @@ type Engine struct {
 }
 
 func NewEngine(onChange func()) *Engine {
-	e := &Engine{cfg: loadConfig(), onChange: onChange, wake: make(chan struct{}, 1), markSent: map[string]bool{}, savedSeen: map[string]time.Time{}}
+	e := &Engine{cfg: loadConfig(), onChange: onChange, wake: make(chan struct{}, 1), stop: make(chan struct{}), markSent: map[string]bool{}, savedSeen: map[string]time.Time{}}
 	if e.onChange == nil {
 		e.onChange = func() {}
 	}
@@ -1158,18 +1161,32 @@ func (e *Engine) round() {
 	e.onChange()
 }
 
-// Run keeps syncing until the program ends: a round every Interval, and at once when something asks for one. Next to
-// it runs the fast loop (tick in watch.go).
+// Stop ends Run: both loops finish what they are doing and stop.
+func (e *Engine) Stop() {
+	e.stopOnce.Do(func() { close(e.stop) })
+}
+
+// Run keeps syncing until Stop (or the end of the program): a round every Interval, and at once when something asks
+// for one. Next to it runs the fast loop (tick in watch.go). Run returns when both have stopped.
 func (e *Engine) Run() {
+	fast := make(chan struct{})
 	go func() {
+		defer close(fast)
 		for {
-			time.Sleep(WatchEvery)
+			select {
+			case <-e.stop:
+				return
+			case <-time.After(WatchEvery):
+			}
 			e.tick(time.Now())
 		}
 	}()
 	for {
 		e.round()
 		select {
+		case <-e.stop:
+			<-fast
+			return
 		case <-e.wake:
 		case <-time.After(Interval):
 		}
