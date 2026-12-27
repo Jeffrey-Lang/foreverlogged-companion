@@ -69,7 +69,7 @@ func getStamp(server, token string) (string, int) {
 
 // forgetSite drops what the companion remembers of the site, for another account or site. Call with the lock held.
 func (e *Engine) forgetSite() {
-	e.site, e.stamp, e.noStamps = siteText{}, "", false
+	e.site, e.stamp, e.noStamps, e.checked = siteText{}, "", false, time.Time{}
 	e.stampIdle, e.stampIdleAt, e.stampOff = 0, time.Time{}, time.Time{}
 }
 
@@ -121,8 +121,9 @@ func (e *Engine) stampTick(now time.Time) {
 				e.stampPoked, wake = ask, true
 			}
 		case e.state.Status == "ok":
-			// Nothing changed on the site: still in sync.
+			// Nothing changed on the site: still in sync, and checked just now.
 			e.state.LastSync = now.Format(time.RFC3339)
+			e.checked = now
 		}
 	}
 	e.mu.Unlock()

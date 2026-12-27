@@ -10,12 +10,14 @@ import (
 	"time"
 )
 
-// Addon 3.0 saves its actions only when the data file names a companion that reads them.
+// Addon 3.0 saves its actions only when the data file names a companion that reads them, and shows the player when
+// the companion last checked with the site.
 func TestDataFileNamesTheCompanion(t *testing.T) {
 	c := Config{Acked: []string{"a1", "a2"}, Errors: map[string]string{"a2": "That raid has already started."}}
-	file := dataFile("FS1^1800000000^Tamsin\ng^ashen-vale^Ashen Vale^raider^1", c)
+	file := dataFile("FS1^1800000000^Tamsin\ng^ashen-vale^Ashen Vale^raider^1", c, time.Unix(1798300000, 0))
 	want := "-- Written by the ForeverLogged companion. Do not edit: it is overwritten.\n" +
 		"ForeverLoggedCompanion = \"" + Version + "\"\n" +
+		"ForeverLoggedChecked = 1798300000\n" +
 		"ForeverLoggedSync = [==[\nFS1^1800000000^Tamsin\ng^ashen-vale^Ashen Vale^raider^1]==]\n" +
 		"ForeverLoggedAcks = \"a1,a2\"\n" +
 		"ForeverLoggedSyncErrors = [==[\na2^That raid has already started.]==]\n"
@@ -25,8 +27,47 @@ func TestDataFileNamesTheCompanion(t *testing.T) {
 	// The version comes from the one place it is defined, and nothing in it can break out of the Lua string.
 	defer func(old string) { Version = old }(Version)
 	Version = "9.8.7-test\"\n os.exit()"
-	if file := dataFile("FS1^1^x", Config{}); !strings.Contains(file, "\nForeverLoggedCompanion = \"9.8.7-testos.exit\"\n") {
+	if file := dataFile("FS1^1^x", Config{}, time.Time{}); !strings.Contains(file, "\nForeverLoggedCompanion = \"9.8.7-testos.exit\"\nForeverLoggedChecked = 0\n") {
 		t.Fatalf("dataFile = %q", file)
+	}
+}
+
+// Two data files are compared without what only says when: the time field of the site's first line, and the moment
+// of the last check. The rest of that first line counts: it holds the player's display name.
+func TestWithoutTimes(t *testing.T) {
+	c := Config{Acked: []string{"a1"}}
+	text := "FS1^1800000000^Tamsin\ng^ashen-vale^Ashen Vale^raider^1"
+	file := dataFile(text, c, time.Unix(1798300000, 0))
+	later := dataFile("FS1^1800000300^Tamsin\ng^ashen-vale^Ashen Vale^raider^1", c, time.Unix(1798300900, 0))
+	if file == later || withoutTimes(file) != withoutTimes(later) {
+		t.Fatalf("two files that differ in their times only:\n%s\n%s", withoutTimes(file), withoutTimes(later))
+	}
+	for what, other := range map[string]string{
+		"another display name": dataFile("FS1^1800000000^Tamsin the Bold\ng^ashen-vale^Ashen Vale^raider^1", c, time.Unix(1798300000, 0)),
+		"another line":         dataFile("FS1^1800000000^Tamsin\ng^ashen-vale^Ashen Vale^officer^1", c, time.Unix(1798300000, 0)),
+		"another ack":          dataFile(text, Config{Acked: []string{"a1", "a2"}}, time.Unix(1798300000, 0)),
+		"a file without the moment of the last check": strings.Replace(file, "ForeverLoggedChecked = 1798300000\n", "", 1),
+	} {
+		if withoutTimes(file) == withoutTimes(other) {
+			t.Errorf("%s does not count as a difference", what)
+		}
+	}
+	// The site's text on its own, as it is compared after a fetch.
+	if withoutTimes(text) != withoutTimes("FS1^1800000300^Tamsin\ng^ashen-vale^Ashen Vale^raider^1") || withoutTimes(text) == withoutTimes("FS1^1800000000^Tamsin the Bold\ng^ashen-vale^Ashen Vale^raider^1") {
+		t.Fatal("the site's text: only its time may differ")
+	}
+	if got := withoutTimes("FS1^1800000000"); got != "FS1^" {
+		t.Fatalf("a first line without a name: %q", got)
+	}
+	// The moment in a file, read back and replaced.
+	if got := checkedIn(file); got != 1798300000 {
+		t.Fatalf("checkedIn = %d", got)
+	}
+	if got := checkedIn("ForeverLoggedSync = nil\n"); got != 0 {
+		t.Fatalf("checkedIn of a file without the line = %d", got)
+	}
+	if got, want := withChecked(file, time.Unix(1798300060, 0)), strings.Replace(file, "1798300000\nForeverLoggedSync", "1798300060\nForeverLoggedSync", 1); got != want {
+		t.Fatalf("withChecked =\n%s\nwant\n%s", got, want)
 	}
 }
 

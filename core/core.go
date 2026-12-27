@@ -22,6 +22,7 @@ import (
 	"regexp"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -332,31 +333,75 @@ func luaLong(s string) string {
 var notVersion = regexp.MustCompile(`[^0-9A-Za-z.+-]`)
 
 // dataFile is the Lua file the addon loads. ForeverLoggedCompanion tells the addon which companion wrote it: addon 3.0
-// saves its actions (actions.go) only when it sees a companion that reads them.
-func dataFile(text string, c Config) string {
+// saves its actions (actions.go) only when it sees a companion that reads them. ForeverLoggedChecked is the moment the
+// companion last checked with the site with success (its stamp or its text), in seconds since 1970: the addon shows it
+// to the player. The time in the site's own text is the time of the last change (cycle).
+func dataFile(text string, c Config, checked time.Time) string {
 	var errs []string
 	for id, msg := range c.Errors {
 		errs = append(errs, id+"^"+strings.ReplaceAll(msg, "\n", " "))
 	}
 	sort.Strings(errs)
+	var at int64
+	if !checked.IsZero() {
+		at = checked.Unix()
+	}
 	return "-- Written by the ForeverLogged companion. Do not edit: it is overwritten.\n" +
-		"ForeverLoggedCompanion = \"" + notVersion.ReplaceAllString(Version, "") + "\"\n" +
+		"ForeverLoggedCompanion = \"" + notVersion.ReplaceAllString(Version, "") + "\"" +
+		checkedKey + strconv.FormatInt(at, 10) + "\n" +
 		"ForeverLoggedSync = " + luaLong(text) + "\n" +
 		"ForeverLoggedAcks = \"" + strings.Join(c.Acked, ",") + "\"\n" +
 		"ForeverLoggedSyncErrors = " + luaLong(strings.Join(errs, "\n")) + "\n"
 }
 
-// withoutStamp drops the line with the time of the site's answer, so two files can be compared.
-func withoutStamp(file string) string {
-	at := strings.Index(file, "FS1^")
+// checkedKey is what stands in front of the moment of the last check in the data file, from the end of the line
+// before it. checkedEvery is how old that moment may get before the file is rewritten for it alone.
+const (
+	checkedKey   = "\nForeverLoggedChecked = "
+	checkedEvery = time.Minute
+)
+
+// digits finds the run of digits that starts at from.
+func digits(s string, from int) (to int) {
+	for to = from; to < len(s) && s[to] >= '0' && s[to] <= '9'; to++ {
+	}
+	return to
+}
+
+// withoutTimes drops from a data file (or from the site's text) what only says when: the time field of the site's
+// first line ("FS1^<time>^<display name>") and the moment of the last check. Two files that are the same without
+// them hold the same for the addon. The display name stays in: it is something that can change.
+func withoutTimes(file string) string {
+	if at := strings.Index(file, checkedKey); at >= 0 {
+		from := at + len(checkedKey)
+		file = file[:from] + file[digits(file, from):]
+	}
+	if at := strings.Index(file, "FS1^"); at >= 0 {
+		from := at + len("FS1^")
+		file = file[:from] + file[digits(file, from):]
+	}
+	return file
+}
+
+// checkedIn reads the moment of the last check from a data file, 0 when it has none.
+func checkedIn(file string) int64 {
+	at := strings.Index(file, checkedKey)
+	if at < 0 {
+		return 0
+	}
+	from := at + len(checkedKey)
+	n, _ := strconv.ParseInt(file[from:digits(file, from)], 10, 64)
+	return n
+}
+
+// withChecked puts another moment of the last check into a data file and leaves the rest as it is.
+func withChecked(file string, checked time.Time) string {
+	at := strings.Index(file, checkedKey)
 	if at < 0 {
 		return file
 	}
-	end := strings.Index(file[at:], "\n")
-	if end < 0 {
-		return file[:at]
-	}
-	return file[:at] + file[at+end:]
+	from := at + len(checkedKey)
+	return file[:from] + strconv.FormatInt(checked.Unix(), 10) + file[digits(file, from):]
 }
 
 // rename moves a file over another one (a test makes it fail); writePause is how long a move that failed waits for the
@@ -465,6 +510,9 @@ type plan struct {
 	// either: the fast loop asks again when its wait is over.
 	stamp    string
 	noStamps bool
+	// checked is when the companion last checked with the site with success, as far as the engine knows: the data file
+	// tells the addon. A fetch in this round is later still.
+	checked time.Time
 }
 
 // sendSaved is the game-to-site half of a round: the signups of the old outbox, the actions, the character report and
@@ -617,20 +665,31 @@ func cycle(c *Config, site *siteText, p plan) (result, error) {
 			return r, fmt.Errorf("Reading from the site failed (the site answered %d).", status)
 		}
 		r.stampMoved = p.stamp != "" && site.stamp != "" && p.stamp != site.stamp
-		r.textSame = site.text != "" && withoutStamp(site.text) == withoutStamp(sync.Text)
+		r.textSame = site.text != "" && withoutTimes(site.text) == withoutTimes(sync.Text)
 		*site = siteText{text: sync.Text, stamp: stamp, at: now()}
 		r.fetched = true
 	}
 	r.user, r.guilds = summary(site.text)
+	// The last check is the last stamp the engine heard that matched, or the fetch of this text when that is later.
+	checked := p.checked
+	if site.at.After(checked) {
+		checked = site.at
+	}
 	path := filepath.Join(addon, "CompanionData.lua")
-	fresh := dataFile(site.text, *c)
+	fresh := dataFile(site.text, *c, checked)
 	old, _ := os.ReadFile(path)
-	// Only the time differs: leave the file, or it would be rewritten every round.
-	r.changed = withoutStamp(string(old)) != withoutStamp(fresh)
-	if r.changed {
+	// Only the times differ: leave the file, or it would be rewritten every round.
+	r.changed = withoutTimes(string(old)) != withoutTimes(fresh)
+	switch {
+	case r.changed:
 		if err := writeFile(path, fresh); err != nil {
 			return r, fmt.Errorf("Could not write to the addon folder: %v", err)
 		}
+	case checked.Unix()-checkedIn(string(old)) >= int64(checkedEvery/time.Second):
+		// Nothing changed, and the moment of the last check in the file is a minute old: only that number is replaced.
+		// The time in the site's text stays the time of the last change. When the file cannot be written now, the next
+		// round tries again: nothing is lost.
+		_ = writeFile(path, withChecked(string(old), checked))
 	}
 	return r, nil
 }
@@ -692,6 +751,9 @@ type Engine struct {
 	stamp     string
 	noStamps  bool
 	fetchNext bool
+	// checked is when the companion last checked with the site with success: a stamp that matched the text, or a fetch
+	// of the text. With the lock held. The data file tells the addon (dataFile).
+	checked time.Time
 	// The fast loop's own memory of the stamp: the link it belongs to, when to ask again, how many asks failed in a
 	// row, and the change a round was last asked for.
 	stampFor      string
@@ -1044,7 +1106,7 @@ func (e *Engine) round() {
 	}
 	site := e.site
 	// The first round, and one that follows trouble, fetches the site's text whatever the stamp says.
-	p := plan{fetch: e.fetchNext || e.state.Status != "ok", stamp: e.stamp, noStamps: e.noStamps, partial: e.unreadRounds >= unreadTold}
+	p := plan{fetch: e.fetchNext || e.state.Status != "ok", stamp: e.stamp, noStamps: e.noStamps, partial: e.unreadRounds >= unreadTold, checked: e.checked}
 	e.fetchNext = false
 	e.mu.Unlock()
 	// The round looks at the saved variables itself. When they are not at rest (the game wrote just now and may not be
@@ -1070,6 +1132,9 @@ func (e *Engine) round() {
 		e.cfg.LootSent, e.cfg.LootRefused = cfg.LootSent, cfg.LootRefused
 		e.cfg.ActionMissed = cfg.ActionMissed
 		e.site = site
+		if r.fetched && site.at.After(e.checked) {
+			e.checked = site.at
+		}
 		// The round's own stamp is from before its fetch. When the fast loop heard another one meanwhile, that one is
 		// newer and stays.
 		if r.stampAsked && e.stamp == p.stamp {

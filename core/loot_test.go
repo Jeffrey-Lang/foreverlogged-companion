@@ -390,7 +390,7 @@ func TestDataFileCarriesRefusedAwardsForTheAddon(t *testing.T) {
 		"loot:" + lootKey(2): "The master looter is not one of your characters on the site.",
 		"sig1":               "That raid has already started.",
 	}}
-	file := dataFile("FS1^1800000000^Jef", c)
+	file := dataFile("FS1^1800000000^Jef", c, time.Time{})
 	start := strings.Index(file, "ForeverLoggedSyncErrors = [==[\n")
 	if start < 0 {
 		t.Fatalf("no errors in %q", file)

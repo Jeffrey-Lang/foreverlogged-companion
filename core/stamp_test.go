@@ -65,6 +65,127 @@ func TestCycleFetchesTheTextOnlyWhenItIsNeeded(t *testing.T) {
 	}
 }
 
+// The addon shows the player when the companion last checked with the site. That moment is in the data file, and the
+// file is rewritten for it at most once a minute: only that number changes, also not the time in the site's text,
+// which stays the time of the last change. Nothing is said in the log for it.
+func TestCycleWritesWhenTheCompanionLastChecked(t *testing.T) {
+	s := newFakeSite(t)
+	s.stamp = "A"
+	wow := gameFolder(t)
+	clock := setClock(t, stampNow)
+	c := Config{Server: s.URL, Token: "flc_x", WoW: wow, Errors: map[string]string{}}
+	var site siteText
+	checked := func(at time.Time) string { return fmt.Sprintf("\nForeverLoggedChecked = %d\n", at.Unix()) }
+	if _, err := cycle(&c, &site, plan{}); err != nil {
+		t.Fatal(err)
+	}
+	first := dataOf(t, wow)
+	if !strings.Contains(first, checked(stampNow)) {
+		t.Fatalf("CompanionData.lua = %q", first)
+	}
+	// The fast loop asked the stamp half a minute later: not a minute yet, so the file stays.
+	*clock = stampNow.Add(30 * time.Second)
+	if r, err := cycle(&c, &site, plan{stamp: "A", checked: *clock}); err != nil || r.changed || r.fetched || dataOf(t, wow) != first {
+		t.Fatalf("half a minute later: %+v, %v", r, err)
+	}
+	// A minute after the moment in the file: that number is replaced, and nothing else.
+	*clock = stampNow.Add(60 * time.Second)
+	r, err := cycle(&c, &site, plan{stamp: "A", checked: *clock})
+	if err != nil || r.changed || r.fetched {
+		t.Fatalf("a minute later: %+v, %v", r, err)
+	}
+	if got, want := dataOf(t, wow), strings.Replace(first, checked(stampNow), checked(*clock), 1); got != want {
+		t.Fatalf("CompanionData.lua =\n%s\nwant\n%s", got, want)
+	}
+	// The round fetches the text itself (five minutes passed): that is a check too. The site's answer has a new time
+	// and nothing else is new, so the text in the file keeps the time of the last change.
+	*clock = stampNow.Add(FullEvery)
+	s.set(func() { s.text = strings.Replace(s.text, "FS1^1800000000^", "FS1^1800000300^", 1) })
+	r, err = cycle(&c, &site, plan{stamp: "A", checked: stampNow.Add(4 * time.Minute)})
+	if err != nil || !r.fetched || r.changed {
+		t.Fatalf("a fetch that brought nothing new: %+v, %v", r, err)
+	}
+	if got := dataOf(t, wow); !strings.Contains(got, checked(*clock)) || !strings.Contains(got, "\nFS1^1800000000^Tamsin\n") {
+		t.Fatalf("CompanionData.lua = %q", got)
+	}
+	// Something did change, seconds later: the file is written at once, with the site's new time.
+	*clock = stampNow.Add(FullEvery + 5*time.Second)
+	s.set(func() { s.stamp, s.text = "B", "FS1^1800000305^Tamsin\ng^ashen-vale^Ashen Vale^officer^1" })
+	r, err = cycle(&c, &site, plan{stamp: "B", checked: *clock})
+	if err != nil || !r.fetched || !r.changed {
+		t.Fatalf("a change: %+v, %v", r, err)
+	}
+	if got := dataOf(t, wow); !strings.Contains(got, checked(*clock)) || !strings.Contains(got, "\nFS1^1800000305^Tamsin\ng^ashen-vale^Ashen Vale^officer^1") {
+		t.Fatalf("CompanionData.lua = %q", got)
+	}
+	// Only the display name changed: it is in the site's first line, next to the time, and it comes through.
+	*clock = stampNow.Add(FullEvery + 10*time.Second)
+	s.set(func() { s.stamp, s.text = "C", "FS1^1800000310^Tamsin the Bold\ng^ashen-vale^Ashen Vale^officer^1" })
+	r, err = cycle(&c, &site, plan{stamp: "C", checked: *clock})
+	if err != nil || !r.changed || r.textSame || r.user != "Tamsin the Bold" || !strings.Contains(dataOf(t, wow), "\nFS1^1800000310^Tamsin the Bold\n") {
+		t.Fatalf("another display name: %+v, %v, CompanionData.lua = %q", r, err, dataOf(t, wow))
+	}
+}
+
+// With the turns of both loops: while the site answers, the moment in the data file is never far behind, the file is
+// rewritten for it at most once a minute, and the log says "Updated the addon" only for the first write. When the site
+// stops answering, the moment stays where it was.
+func TestTheDataFileSaysWhenTheCompanionLastChecked(t *testing.T) {
+	s := newFakeSite(t)
+	s.stamp = "A"
+	clock := setClock(t, stampNow)
+	e, wow := siteEngine(t, s.URL)
+	gameWrites(t, wow, "A", actionsFile(), stampNow.Add(-time.Hour))
+	e.round()
+	at, last := stampNow, dataOf(t, wow)
+	var written []time.Duration // when the file was rewritten, counted from the start
+	// turns takes a turn of the fast loop every second, and a round when one is asked for and every 30 seconds.
+	turns := func(d time.Duration) {
+		t.Helper()
+		for end := at.Add(d); at.Before(end); {
+			at = at.Add(time.Second)
+			*clock = at
+			e.tick(at)
+			if !poked(e) && at.Sub(stampNow)%Interval != 0 {
+				continue
+			}
+			e.round()
+			if file := dataOf(t, wow); file != last {
+				if withoutTimes(file) != withoutTimes(last) {
+					t.Fatalf("more than the moment changed after %v", at.Sub(stampNow))
+				}
+				written, last = append(written, at.Sub(stampNow)), file
+			}
+			if behind := at.Unix() - checkedIn(last); behind < 0 || behind > 90 {
+				t.Fatalf("after %v the moment in the data file is %d seconds behind", at.Sub(stampNow), behind)
+			}
+		}
+	}
+	turns(10 * time.Minute)
+	for i := 1; i < len(written); i++ {
+		if written[i]-written[i-1] < time.Minute {
+			t.Fatalf("the file was rewritten twice within a minute: after %v", written)
+		}
+	}
+	if len(written) < 8 || hasLog(e, "Updated the addon. Type /reload in game to see it.") != 1 {
+		t.Fatalf("rewritten after %v; log %v", written, logTexts(e))
+	}
+	// The site stops answering: from then on the companion did not check, and the file never says it did.
+	s.set(func() { s.status[stampPath], s.status[syncPath] = 500, 500 })
+	stopped := at
+	for end := at.Add(10 * time.Minute); at.Before(end); {
+		at = at.Add(time.Second)
+		*clock = at
+		e.tick(at)
+		if poked(e) || at.Sub(stampNow)%Interval == 0 {
+			e.round()
+		}
+	}
+	if got := checkedIn(dataOf(t, wow)); got > stopped.Unix() || stopped.Unix()-got > 90 {
+		t.Fatalf("ten minutes after the site stopped answering the data file says the last check was %d seconds after that", got-stopped.Unix())
+	}
+}
+
 func TestCycleFetchesAfterItSentSomething(t *testing.T) {
 	s := newFakeSite(t)
 	s.stamp = "A"
