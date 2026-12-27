@@ -388,11 +388,23 @@ func TestStampTickWaitsLongerAfterEveryFailure(t *testing.T) {
 	if s.hits(stampPath) != 8 || e.stamp != "A" || e.noStamps {
 		t.Fatalf("after the first answer: %d asks, stamp %q, noStamps %v", s.hits(stampPath), e.stamp, e.noStamps)
 	}
-	// And the next failure starts at a minute again.
+	// And the next failure starts at a minute again: the answer in between ended the row of failures.
 	s.set(func() { s.status[stampPath] = 500 })
 	stampTicks(e, 800*time.Second, 855*time.Second)
 	if s.hits(stampPath) != 9 {
 		t.Fatalf("a new failure: %d asks", s.hits(stampPath))
+	}
+	stampTicks(e, 860*time.Second, 860*time.Second) // a minute after it, not five
+	if s.hits(stampPath) != 10 {
+		t.Fatalf("a minute after a new failure: %d asks", s.hits(stampPath))
+	}
+	stampTicks(e, 865*time.Second, 975*time.Second) // then two minutes
+	if s.hits(stampPath) != 10 {
+		t.Fatalf("within two minutes of the second new failure: %d asks", s.hits(stampPath))
+	}
+	stampTicks(e, 980*time.Second, 980*time.Second)
+	if s.hits(stampPath) != 11 {
+		t.Fatalf("two minutes after the second new failure: %d asks", s.hits(stampPath))
 	}
 }
 
