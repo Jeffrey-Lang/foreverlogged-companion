@@ -9,39 +9,29 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// runningPrograms lists the program file of every running program this user may ask it of. The list of programs comes
-// from a snapshot of the system's process list; per program the companion asks for the path of its program file and
-// nothing else, with the least a program can be asked with (PROCESS_QUERY_LIMITED_INFORMATION: no memory, no
-// handles, no command line). A program of another user or of the system does not answer, and is left out.
-func runningPrograms() ([]string, error) {
+// runningPrograms lists the name of the program file of every running program, from a snapshot of the system's
+// process list. That is all it reads: the name the list itself holds for each program ("Wow.exe"). No program is
+// opened or asked anything, so nothing of this can look to the game's own guard like a program reaching into the
+// game. The only thing opened and closed here is the snapshot, which is the companion's own.
+func runningPrograms() (running, error) {
 	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
-		return nil, err
+		return running{}, err
 	}
 	defer windows.CloseHandle(snapshot)
 	var entry windows.ProcessEntry32
 	entry.Size = uint32(unsafe.Sizeof(entry))
-	var list []string
-	buf := make([]uint16, windows.MAX_LONG_PATH)
+	var names []string
 	for err = windows.Process32First(snapshot, &entry); err == nil; err = windows.Process32Next(snapshot, &entry) {
-		if entry.ProcessID == 0 {
-			continue // the system's idle process: no program
+		if name := windows.UTF16ToString(entry.ExeFile[:]); name != "" {
+			names = append(names, name)
 		}
-		process, denied := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, entry.ProcessID)
-		if denied != nil {
-			continue // not this user's to ask
-		}
-		size := uint32(len(buf))
-		if windows.QueryFullProcessImageName(process, 0, &buf[0], &size) == nil {
-			list = append(list, windows.UTF16ToString(buf[:size]))
-		}
-		_ = windows.CloseHandle(process)
 	}
 	if !errors.Is(err, windows.ERROR_NO_MORE_FILES) {
-		return nil, err // the list broke off: what it holds says nothing about what it lacks
+		return running{}, err // the list broke off: what it holds says nothing about what it lacks
 	}
-	if len(list) == 0 {
-		return nil, errNoPrograms
+	if len(names) == 0 {
+		return running{}, errNoPrograms
 	}
-	return list, nil
+	return running{names: names}, nil
 }

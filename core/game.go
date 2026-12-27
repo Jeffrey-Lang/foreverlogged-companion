@@ -4,7 +4,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 )
@@ -12,41 +11,54 @@ import (
 // Does the game run? The site's stamp is asked every few seconds only while there is a sign of the player (stamp.go),
 // and somebody who plays for an hour without a /reload gives none: whether the game writes its chat log meanwhile is
 // not certain. A /reload then loads data that may be a minute old, right when a raid leader says "I just planned it,
-// reload". So the fast loop also looks, at most every gameEvery, whether a running program's file lies inside the game
-// folder the companion already knows. While one does, the stamp is asked every MarksEvery.
+// reload". So the fast loop also looks, at most every gameEvery, whether the game is among the running programs.
+// While it is, the stamp is asked every MarksEvery.
 //
-// The companion asks the system for the path of the program file of each running program, and nothing else: no
-// window titles, no arguments, nothing of what a program does (game_windows.go, game_darwin.go). The list stays in
-// memory for the comparison and is never stored or sent. When the list cannot be had, or holds nothing, the companion
-// cannot tell, and the other signs decide as before.
+// The companion never opens or touches another program for this: what the game's own guard makes of that is not
+// known, and a player's account is not to be risked on it. It reads what the system lists of the running programs
+// and nothing else: no window titles, no arguments, nothing of what a program does.
+//
+//   - On Windows the process list gives the name of each program file ("Wow.exe") without opening the program. The
+//     game is a program with the name of a program file in the game folder (game_windows.go). Another program that
+//     happens to have such a name counts too: the companion then asks the site more often than it had to, and
+//     nothing else.
+//   - On macOS ps gives where the program file of each program of this user lies. The game is a program whose file
+//     lies inside the game folder (game_darwin.go).
+//
+// The list stays in memory for the comparison and is never stored or sent. When it cannot be had, or holds nothing,
+// the companion cannot tell, and the other signs decide as before.
 
-// gameEvery is how often the companion looks whether the game runs.
-const gameEvery = 30 * time.Second
+// gameEvery is how often the companion looks whether the game runs. gameNamesEvery is how often it reads which
+// program files the game folder holds.
+const (
+	gameEvery      = 30 * time.Second
+	gameNamesEvery = 5 * time.Minute
+)
 
-// programs lists the path of the program file of every running program, as far as this user may see it. A test puts
-// its own list here.
+// running is what the system lists of the running programs: where the program file of each lies (paths), or, where
+// the system gives no more without the program being opened, only the name of each program file (names).
+type running struct {
+	paths []string
+	names []string
+}
+
+// programs lists the running programs, as far as this user may see them. A test puts its own list here.
 var programs = runningPrograms
 
 // errNoPrograms says that the running programs could not be listed.
 var errNoPrograms = errors.New("the running programs are not known")
 
-// within tells whether the file at path lies inside folder, at any depth. Case does not count: Windows and the usual
-// macOS disk do not tell it apart. On Windows either slash separates.
-func within(path, folder string, windows bool) bool {
-	clean := func(p string) string {
-		if windows {
-			p = strings.TrimPrefix(strings.ReplaceAll(p, `\`, "/"), "//?/")
-		}
-		return strings.TrimRight(strings.ToLower(p), "/")
-	}
-	inside := clean(folder)
-	return inside != "" && strings.HasPrefix(clean(path), inside+"/")
+// within tells whether the file at path lies inside folder, at any depth. Case does not count: the usual macOS disk
+// does not tell it apart.
+func within(path, folder string) bool {
+	inside := strings.TrimRight(strings.ToLower(folder), "/")
+	return inside != "" && strings.HasPrefix(strings.ToLower(path), inside+"/")
 }
 
 // gameAmong tells whether one of the running programs is the game: a program whose file lies inside one of folders,
 // the game folder under each of its paths. The companion's own program (self) never counts, also when somebody put
 // it in the game folder.
-func gameAmong(list, folders, self []string, windows bool) bool {
+func gameAmong(list, folders, self []string) bool {
 	for _, p := range list {
 		own := false
 		for _, s := range self {
@@ -56,12 +68,60 @@ func gameAmong(list, folders, self []string, windows bool) bool {
 			continue
 		}
 		for _, f := range folders {
-			if within(p, f, windows) {
+			if within(p, f) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// gameNamed tells whether one of the running programs has the name of one of the game's program files (exes). Case
+// does not count, and only the whole name does.
+func gameNamed(names, exes []string) bool {
+	for _, n := range names {
+		for _, x := range exes {
+			if strings.EqualFold(n, x) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// exeNames lists the names of the program files (.exe) in the game folder itself, not in the folders inside it. The
+// companion's own program (self, a name) is left out, also when somebody put it in the game folder.
+func exeNames(dir, self string) []string {
+	if dir == "" {
+		return nil
+	}
+	entries, _ := os.ReadDir(dir)
+	var names []string
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.EqualFold(filepath.Ext(name), ".exe") || strings.EqualFold(name, self) {
+			continue
+		}
+		names = append(names, name)
+	}
+	return names
+}
+
+// exeList remembers the names of the game's program files for gameNamesEvery, so the game folder is not listed at
+// every look.
+type exeList struct {
+	dir   string
+	at    time.Time
+	names []string
+}
+
+// of gives the names of the program files in dir: read now when dir is another folder than last time or the names
+// are gameNamesEvery old, else as they were read.
+func (l *exeList) of(dir, self string, now time.Time) []string {
+	if dir != l.dir || now.Sub(l.at) >= gameNamesEvery {
+		l.dir, l.at, l.names = dir, now, exeNames(dir, self)
+	}
+	return l.names
 }
 
 // psPaths reads the answer of ps: a program file per line. A line that is no full path (a shell shows as "-zsh")
@@ -102,7 +162,10 @@ func (e *Engine) gameTick(now time.Time) {
 	runs := false
 	if list, err := programs(); err == nil {
 		own, _ := os.Executable()
-		runs = gameAmong(list, bothPaths(wow), bothPaths(own), runtime.GOOS == "windows")
+		runs = gameAmong(list.paths, bothPaths(wow), bothPaths(own))
+		if !runs && len(list.names) > 0 {
+			runs = gameNamed(list.names, e.gameExes.of(wow, filepath.Base(own), now))
+		}
 	}
 	e.mu.Lock()
 	changed := runs != e.gameRuns
