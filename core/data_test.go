@@ -212,6 +212,87 @@ func TestSaveConfigFromTwoSidesAtOnce(t *testing.T) {
 	}
 }
 
+// A save that starts in the window runs with the engine's lock held. When the settings cannot be moved into place at
+// once (on Windows another program may hold the file), the save waits half a second for its next try. The lock is let
+// go meanwhile, or the window and the fast loop would stand still for a file.
+func TestASaveThatWaitsDoesNotHoldTheEngine(t *testing.T) {
+	gameFolder(t)
+	e := NewEngine(nil)
+	defer func(old func(string, string) error, pause time.Duration) { rename, writePause = old, pause }(rename, writePause)
+	writePause = 400 * time.Millisecond
+	failed := make(chan struct{})
+	var once sync.Once
+	rename = func(string, string) error {
+		once.Do(func() { close(failed) })
+		return errors.New("in use")
+	}
+	saved := make(chan struct{})
+	go func() {
+		e.SetAutoUpdate(false)
+		close(saved)
+	}()
+	<-failed // the first try failed: the save waits for the next one
+	answered := make(chan struct{})
+	go func() {
+		e.State()
+		close(answered)
+	}()
+	held := false
+	select {
+	case <-answered:
+	case <-time.After(200 * time.Millisecond):
+		held = true
+	}
+	<-saved
+	<-answered
+	if held {
+		t.Fatal("the engine did not answer while a save waited for its next try")
+	}
+	if auto, _, _ := e.Prefs(); auto {
+		t.Fatal("the setting itself was lost")
+	}
+}
+
+// While a save waits for its next try, a later save may write newer settings. The first one then stops: its older
+// settings must not land over the newer ones.
+func TestASaveThatWaitedGivesWayToALaterOne(t *testing.T) {
+	gameFolder(t)
+	e := NewEngine(nil)
+	defer func(old func(string, string) error, pause time.Duration) { rename, writePause = old, pause }(rename, writePause)
+	writePause = 200 * time.Millisecond
+	var mu sync.Mutex
+	tries := 0
+	failed := make(chan struct{})
+	rename = func(a, b string) error {
+		mu.Lock()
+		tries++
+		first := tries == 1
+		mu.Unlock()
+		if first {
+			close(failed)
+			return errors.New("in use")
+		}
+		return os.Rename(a, b)
+	}
+	waited := make(chan struct{})
+	go func() {
+		e.SetAutoUpdate(false) // its first try fails, and it waits
+		close(waited)
+	}()
+	<-failed
+	e.MarkStarted() // another setting changes meanwhile: saved at once, with both
+	<-waited
+	if got := loadConfig(); !got.NoAutoUpdate || !got.AutostartSet {
+		t.Fatalf("the older settings landed over the newer ones: automatic updates off %v, autostart chosen %v", got.NoAutoUpdate, got.AutostartSet)
+	}
+	if tries != 2 {
+		t.Fatalf("%d tries to move settings into place, want 2: the save that waited has nothing left to do", tries)
+	}
+	if got := filesIn(t, filepath.Dir(ConfigPath())); got != "companion.json" {
+		t.Fatalf("next to the settings: %s", got)
+	}
+}
+
 // A companion that is stopped between writing the new settings and moving them into place leaves that file behind,
 // and it holds the token. The next start removes it. A file of the last minute may be a save that is under way (the
 // console program next to the window), and anything else in the folder is not the companion's to touch.

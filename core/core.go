@@ -134,7 +134,11 @@ func loadConfig() Config {
 	return c
 }
 
-func saveConfig(c Config) error {
+func saveConfig(c Config) error { return storeConfig(c, nil) }
+
+// storeConfig is saveConfig with a say in what a move that failed does before its next try: again waits, and tells
+// whether there is a next try (nil: wait writePause, and go on).
+func storeConfig(c Config, again func() bool) error {
 	p := ConfigPath()
 	b, _ := json.MarshalIndent(c, "", "  ")
 	// A round saves the settings several times: what did not change is not written again.
@@ -156,7 +160,7 @@ func saveConfig(c Config) error {
 		err = closed
 	}
 	if err == nil {
-		err = moveOver(tmp, p)
+		err = moveOver(tmp, p, again)
 	}
 	if err != nil {
 		_ = os.Remove(tmp)
@@ -448,16 +452,24 @@ func writeFile(path, content string) error {
 	if err := os.WriteFile(tmp, []byte(content), 0o644); err != nil {
 		return err
 	}
-	return moveOver(tmp, path)
+	return moveOver(tmp, path, nil)
 }
 
+// errGaveWay says that a move was not tried again: something newer took its place.
+var errGaveWay = errors.New("a later save took over")
+
 // moveOver moves the file tmp over path. On Windows that fails while another program has path open, and the game has
-// the addon's data file open right after a /reload: the move is tried three times.
-func moveOver(tmp, path string) error {
+// the addon's data file open right after a /reload: the move is tried three times. Before every further try again
+// waits and tells whether to go on (nil: wait writePause, and go on).
+func moveOver(tmp, path string, again func() bool) error {
 	var err error
 	for try := 0; try < 3; try++ {
 		if try > 0 {
-			time.Sleep(writePause)
+			if again == nil {
+				time.Sleep(writePause)
+			} else if !again() {
+				return errGaveWay
+			}
 		}
 		if err = rename(tmp, path); err == nil {
 			return nil
@@ -815,6 +827,9 @@ type Engine struct {
 	saved savedWatch
 	// slowAt is when the fast loop last did its five-second work (tick).
 	slowAt time.Time
+	// saves counts the saves of the settings that started with the lock held (save), so one that had to wait knows
+	// whether a later one came.
+	saves int
 }
 
 func NewEngine(onChange func()) *Engine {
@@ -831,6 +846,21 @@ func NewEngine(onChange func()) *Engine {
 	e.signAt = now() // the start is a sign that the player is around
 	e.settle()
 	return e
+}
+
+// save writes the settings as they are now. Call it with the lock held, as the last thing before the lock is let go.
+// When the file cannot be moved into place at once (on Windows another program may hold it), the lock is let go while
+// the next try waits: the window and the fast loop do not stand still for a file. A later save meanwhile wrote newer
+// settings: this one then stops.
+func (e *Engine) save() {
+	e.saves++
+	mine := e.saves
+	_ = storeConfig(e.cfg, func() bool {
+		e.mu.Unlock()
+		time.Sleep(writePause)
+		e.mu.Lock()
+		return e.saves == mine
+	})
 }
 
 // Note adds a line to the activity list.
@@ -851,7 +881,7 @@ func (e *Engine) Prefs() (autoUpdate bool, autostartSet bool, lastVersion string
 func (e *Engine) SetAutoUpdate(on bool) {
 	e.mu.Lock()
 	e.cfg.NoAutoUpdate = !on
-	_ = saveConfig(e.cfg)
+	e.save()
 	e.mu.Unlock()
 	e.onChange()
 }
@@ -861,7 +891,7 @@ func (e *Engine) MarkStarted() {
 	e.mu.Lock()
 	e.cfg.AutostartSet = true
 	e.cfg.LastVersion = Version
-	_ = saveConfig(e.cfg)
+	e.save()
 	e.mu.Unlock()
 }
 
@@ -875,7 +905,7 @@ func (e *Engine) SetServer(server string) {
 		e.forgetSite()
 	}
 	e.state.Server = e.cfg.Server
-	_ = saveConfig(e.cfg)
+	e.save()
 	e.mu.Unlock()
 }
 
@@ -959,9 +989,9 @@ func (e *Engine) SetWoW(path string) bool {
 	e.cfg.WoW = dir
 	e.fetchNext = true
 	e.signAt = now()
-	_ = saveConfig(e.cfg)
 	e.settle()
 	e.log("info", "Game folder set to "+dir)
+	e.save()
 	e.mu.Unlock()
 	e.onChange()
 	e.poke()
@@ -1055,11 +1085,11 @@ func (e *Engine) Link() {
 					e.cfg.ReportHash = ""
 					forgetLoot(&e.cfg)
 					e.forgetSite()
-					_ = saveConfig(e.cfg)
 					e.state.LinkCode, e.state.LinkURL = "", ""
 					e.state.Status, e.state.Message = "starting", "Linked. Syncing..."
 					e.state.Linked = true
 					e.log("ok", "Linked to your account.")
+					e.save()
 				}
 				e.mu.Unlock()
 				e.onChange()
@@ -1092,11 +1122,11 @@ func (e *Engine) Unlink() {
 	e.cfg.ReportHash = ""
 	forgetLoot(&e.cfg)
 	e.forgetSite()
-	_ = saveConfig(e.cfg)
 	e.state.User, e.state.Guilds, e.state.LastSync = "", []Guild{}, ""
 	e.state.Status = ""
 	e.settle()
 	e.log("info", "This computer is unlinked.")
+	e.save()
 	e.mu.Unlock()
 	e.onChange()
 	if token != "" {
@@ -1162,6 +1192,7 @@ func (e *Engine) round() {
 	e.mu.Lock()
 	// The player may have unlinked, changed folder or pointed the companion at another site while the round ran: then
 	// what this round learned (the old site's loot answers too) is not kept.
+	write := false // the engine's own settings are to be written when the round is done
 	if e.cfg.Token == cfg.Token && e.cfg.WoW == cfg.WoW && e.cfg.Server == cfg.Server {
 		e.cfg.Acked, e.cfg.Errors = cfg.Acked, cfg.Errors
 		e.cfg.ReportHash = cfg.ReportHash
@@ -1254,7 +1285,7 @@ func (e *Engine) round() {
 			e.cfg.ReportHash = ""
 			forgetLoot(&e.cfg)
 			e.forgetSite()
-			_ = saveConfig(e.cfg)
+			write = true
 			e.state.User, e.state.Guilds = "", []Guild{}
 			e.state.Status = ""
 			e.settle()
@@ -1286,7 +1317,10 @@ func (e *Engine) round() {
 		}
 	} else {
 		// The round saved the settings it started with: write the current ones again.
-		_ = saveConfig(e.cfg)
+		write = true
+	}
+	if write {
+		e.save()
 	}
 	e.mu.Unlock()
 	e.onChange()
