@@ -223,13 +223,9 @@ var outboxPattern = regexp.MustCompile(`ForeverLoggedOutbox = "((?:[^"\\]|\\.)*)
 var unescape = strings.NewReplacer(`\"`, `"`, `\\`, `\`)
 
 // readOutbox collects the signups the addon saved, from every account's saved variables.
-func readOutbox(wow string) []entry {
+func readOutbox(s saved) []entry {
 	var out []entry
-	for _, file := range savedFiles(wow) {
-		b, err := os.ReadFile(file)
-		if err != nil {
-			continue
-		}
+	for _, b := range s {
 		m := outboxPattern.FindSubmatch(b)
 		if m == nil {
 			continue
@@ -252,13 +248,9 @@ func readOutbox(wow string) []entry {
 var reportPattern = regexp.MustCompile(`ForeverLoggedReport = "((?:[^"\\]|\\.)*)"`)
 
 // readReport joins the character reports of every account's saved variables (the addon's Report.lua).
-func readReport(wow string) string {
+func readReport(s saved) string {
 	var parts []string
-	for _, file := range savedFiles(wow) {
-		b, err := os.ReadFile(file)
-		if err != nil {
-			continue
-		}
+	for _, b := range s {
 		m := reportPattern.FindSubmatch(b)
 		if m == nil {
 			continue
@@ -273,8 +265,8 @@ func readReport(wow string) string {
 // sendReport posts the character report when it changed since the site last took it. It returns how many
 // characters the site stored and notes for the player. Only an unlinked token is an error: a report
 // problem must never abort the round.
-func sendReport(c *Config) (int, []string, error) {
-	report := readReport(c.WoW)
+func sendReport(c *Config, s saved) (int, []string, error) {
+	report := readReport(s)
 	if report == "" {
 		return 0, nil, nil
 	}
@@ -401,6 +393,10 @@ type result struct {
 	acted         int
 	actionNotes   []string
 	actionTrouble string
+	// busy: this round left the saved variables alone, because the game was writing them or one could not be read
+	// (unread says why, in a few words).
+	busy   bool
+	unread string
 	// fetched: this round fetched the site's text. When it asked the site's stamp first (stampAsked): what the site
 	// answered ("" for none) and whether it has no stamps at all.
 	fetched    bool
@@ -422,15 +418,16 @@ type plan struct {
 }
 
 // sendSaved is the game-to-site half of a round: the signups of the old outbox, the actions, the character report and
-// the loot awards. It returns an error only for what stops the round.
-func sendSaved(c *Config, r *result) error {
+// the loot awards, all from the saved variables as they were read once for this round. It returns an error only for
+// what stops the round.
+func sendSaved(c *Config, s saved, r *result) error {
 	acked := map[string]bool{}
 	for _, id := range c.Acked {
 		acked[id] = true
 	}
 	saved := map[string]bool{} // the ids the addon still has, in its outbox or in its actions
 	var send []entry
-	for _, e := range readOutbox(c.WoW) {
+	for _, e := range readOutbox(s) {
 		saved[e.ID] = true
 		if !acked[e.ID] {
 			send = append(send, e)
@@ -466,7 +463,7 @@ func sendSaved(c *Config, r *result) error {
 		}
 	}
 
-	actions, unread := readActions(c.WoW)
+	actions, unread := readActions(s)
 	var todo []action
 	for _, a := range actions {
 		saved[a.ID] = true
@@ -496,14 +493,14 @@ func sendSaved(c *Config, r *result) error {
 	c.Acked = keep
 	_ = saveConfig(*c)
 
-	reported, notes, err := sendReport(c)
+	reported, notes, err := sendReport(c, s)
 	if err != nil {
 		return err
 	}
 	r.reported, r.reportNotes = reported, notes
 	_ = saveConfig(*c)
 
-	looted, lootNotes, err := sendLoot(c)
+	looted, lootNotes, err := sendLoot(c, s)
 	if err != nil {
 		return err
 	}
@@ -521,8 +518,17 @@ func cycle(c *Config, site *siteText, p plan) (result, error) {
 	if _, err := os.Stat(filepath.Join(addon, "ForeverLogged.toc")); err != nil {
 		return r, errNoAddon
 	}
-	if !p.busy {
-		if err := sendSaved(c, &r); err != nil {
+	r.busy = p.busy
+	if !r.busy {
+		// Every file is read once, for all the readers. When the game was writing meanwhile, or a file could not be
+		// read, nothing of it is used: the round sends nothing and forgets nothing.
+		s, err := readSaved(c.WoW, lookAt(c.WoW))
+		if err != nil {
+			r.busy = true
+			if !errors.Is(err, errMoved) {
+				r.unread = whyUnread(err)
+			}
+		} else if err := sendSaved(c, s, &r); err != nil {
 			return r, err
 		}
 	}
@@ -606,6 +612,8 @@ type Engine struct {
 	// actionsTrouble is the last problem with the actions request as a whole (actions.go), so the same one is logged
 	// once.
 	actionsTrouble string
+	// unreadRounds is how many rounds in a row could not read a saved variables file: when it lasts, the player hears it.
+	unreadRounds int
 	// What the site said last (stamp.go), read and written with the lock held: its text with the stamp it was fetched
 	// with (site), its stamp as it answered last ("" when it gave none; stamp), that it has no stamps at all
 	// (noStamps), and that the next round fetches the text whatever the stamp says (fetchNext).
@@ -957,11 +965,20 @@ func (e *Engine) round() {
 		}
 		// Trouble with the request as a whole is noted when it changes, not every round. A round that left the saved
 		// variables alone says nothing about it.
-		if !p.busy {
+		if !r.busy {
 			if r.actionTrouble != "" && r.actionTrouble != e.actionsTrouble {
 				e.log("warn", r.actionTrouble)
 			}
 			e.actionsTrouble = r.actionTrouble
+		}
+		// A file that cannot be read for a moment is nothing to tell. When it lasts, nothing made in game goes out.
+		switch {
+		case r.unread != "":
+			if e.unreadRounds++; e.unreadRounds == unreadTold {
+				e.log("warn", "The saved variables of a game account cannot be read ("+r.unread+"). Nothing made in game is sent until they can.")
+			}
+		case !r.busy:
+			e.unreadRounds = 0
 		}
 		if r.reported > 0 {
 			e.log("ok", fmt.Sprintf("Sent %d character%s to the site.", r.reported, map[bool]string{true: "", false: "s"}[r.reported == 1]))
@@ -982,7 +999,7 @@ func (e *Engine) round() {
 			}
 			e.log("warn", msg)
 		}
-		if !p.busy {
+		if !r.busy {
 			if lootTrouble != "" && lootTrouble != e.lootTrouble {
 				e.log("warn", lootTrouble)
 			}

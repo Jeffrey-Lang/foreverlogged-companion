@@ -35,7 +35,7 @@ func TestReadLoot(t *testing.T) {
 	writeSaved(t, wow, "B", lootFile(award(1, 3), strings.Replace(award(4, 1), "Jef Dev#1800000000#4", "Jef%25Dev#1800000000#4", 1)))
 	writeSaved(t, wow, "C", lootFile())
 	writeSaved(t, wow, "D", "ForeverLoggedLoot = \"FLA9^3.0.0^2~A^Later#1#1^1\"\n")
-	got := readLoot(wow)
+	got := readLoot(savedOf(wow))
 	var keys []string
 	for _, r := range got {
 		keys = append(keys, fmt.Sprintf("%s@%d", r.Key, r.Version))
@@ -50,7 +50,7 @@ func TestReadLoot(t *testing.T) {
 	if got[0].Raw != award(1, 3) {
 		t.Errorf("the newer version keeps its own text: %q", got[0].Raw)
 	}
-	if got := readLoot(t.TempDir()); len(got) != 0 {
+	if got := readLoot(savedOf(t.TempDir())); len(got) != 0 {
 		t.Errorf("readLoot of an empty folder = %v", got)
 	}
 }
@@ -139,19 +139,19 @@ func keysIn(text string) []string {
 func TestSendLootPostsNewAndChangedAwardsOnce(t *testing.T) {
 	srv := newLootServer(t)
 	c := lootConfig(t, srv.URL, award(1, 1), award(2, 1))
-	n, notes, err := sendLoot(&c)
+	n, notes, err := sendLoot(&c, savedOf(c.WoW))
 	if err != nil || n != 2 || notes != nil {
 		t.Fatalf("first send = %d, %q, %v; want 2, nil, nil", n, notes, err)
 	}
 	if len(srv.posts) != 1 || !strings.HasPrefix(srv.posts[0], "FLA1^2.0.0^1~") || srv.posts[0] != "FLA1^2.0.0^1~"+award(1, 1)+"~"+award(2, 1) {
 		t.Fatalf("posted %q", srv.posts)
 	}
-	if n, _, _ := sendLoot(&c); n != 0 || len(srv.posts) != 1 {
+	if n, _, _ := sendLoot(&c, savedOf(c.WoW)); n != 0 || len(srv.posts) != 1 {
 		t.Fatalf("unchanged outbox: sent %d, %d posts; want 0 and still 1", n, len(srv.posts))
 	}
 	// The master looter changed award 2: only that one goes again.
 	writeSaved(t, c.WoW, "A", lootFile(award(1, 1), award(2, 2)))
-	if n, _, _ := sendLoot(&c); n != 1 || len(srv.posts) != 2 || strings.Join(keysIn(srv.posts[1]), ",") != lootKey(2)+"@2" {
+	if n, _, _ := sendLoot(&c, savedOf(c.WoW)); n != 1 || len(srv.posts) != 2 || strings.Join(keysIn(srv.posts[1]), ",") != lootKey(2)+"@2" {
 		t.Fatalf("changed award: sent %d, posts %q", n, srv.posts)
 	}
 }
@@ -160,7 +160,7 @@ func TestSendLootRemembersRefusalsAndTellsTheAddon(t *testing.T) {
 	srv := newLootServer(t)
 	srv.answer[lootKey(2)] = "refused:The master looter is not one of your characters on the site."
 	c := lootConfig(t, srv.URL, award(1, 1), award(2, 1))
-	n, notes, err := sendLoot(&c)
+	n, notes, err := sendLoot(&c, savedOf(c.WoW))
 	if err != nil || n != 1 || len(notes) != 1 || notes[0] != "An award was not accepted by the site: "+lootKey(2)+": The master looter is not one of your characters on the site." {
 		t.Fatalf("send = %d, %q, %v", n, notes, err)
 	}
@@ -172,7 +172,7 @@ func TestSendLootRemembersRefusalsAndTellsTheAddon(t *testing.T) {
 	}
 	// The same refused version is not sent again the same day, and the add-on keeps hearing about it.
 	for i := 0; i < 2; i++ {
-		if n, notes, _ := sendLoot(&c); n != 0 || notes != nil || len(srv.posts) != 1 {
+		if n, notes, _ := sendLoot(&c, savedOf(c.WoW)); n != 0 || notes != nil || len(srv.posts) != 1 {
 			t.Fatalf("round %d: sent %d, notes %q, %d posts", i, n, notes, len(srv.posts))
 		}
 	}
@@ -182,7 +182,7 @@ func TestSendLootRemembersRefusalsAndTellsTheAddon(t *testing.T) {
 	// A higher version goes again; taken, the refusal is gone.
 	delete(srv.answer, lootKey(2))
 	writeSaved(t, c.WoW, "A", lootFile(award(1, 1), award(2, 2)))
-	if n, _, _ := sendLoot(&c); n != 1 || len(srv.posts) != 2 {
+	if n, _, _ := sendLoot(&c, savedOf(c.WoW)); n != 1 || len(srv.posts) != 2 {
 		t.Fatalf("higher version: sent %d, %d posts", n, len(srv.posts))
 	}
 	if len(c.Errors) != 0 || len(c.LootRefused) != 0 {
@@ -195,10 +195,10 @@ func TestSendLootForgetsWhatLeftTheOutbox(t *testing.T) {
 	srv.answer[lootKey(2)] = "refused:Broken."
 	c := lootConfig(t, srv.URL, award(1, 1), award(2, 1))
 	c.Errors["sig1"] = "A signup error stays."
-	_, _, _ = sendLoot(&c)
+	_, _, _ = sendLoot(&c, savedOf(c.WoW))
 	// The sync confirmed award 1 and the master looter removed refused award 2 in game.
 	writeSaved(t, c.WoW, "A", lootFile())
-	if n, notes, err := sendLoot(&c); n != 0 || notes != nil || err != nil {
+	if n, notes, err := sendLoot(&c, savedOf(c.WoW)); n != 0 || notes != nil || err != nil {
 		t.Fatalf("empty outbox: %d, %q, %v", n, notes, err)
 	}
 	if len(c.LootSent) != 0 || len(c.LootRefused) != 0 || len(c.Errors) != 1 || c.Errors["sig1"] == "" {
@@ -211,7 +211,7 @@ func TestSendLootRetriesWhatTheSiteCouldNotStore(t *testing.T) {
 	srv.answer[lootKey(1)] = "retry"
 	c := lootConfig(t, srv.URL, award(1, 1))
 	for i := 0; i < 2; i++ {
-		if n, notes, err := sendLoot(&c); n != 0 || notes != nil || err != nil {
+		if n, notes, err := sendLoot(&c, savedOf(c.WoW)); n != 0 || notes != nil || err != nil {
 			t.Fatalf("round %d: %d, %q, %v", i, n, notes, err)
 		}
 	}
@@ -226,7 +226,7 @@ func TestSendLootServerTrouble(t *testing.T) {
 		srv.status = status
 		c := lootConfig(t, srv.URL, award(1, 1))
 		for i := 0; i < 2; i++ {
-			if n, notes, err := sendLoot(&c); n != 0 || notes != nil || err != nil {
+			if n, notes, err := sendLoot(&c, savedOf(c.WoW)); n != 0 || notes != nil || err != nil {
 				t.Fatalf("%d: send = %d, %q, %v", status, n, notes, err)
 			}
 		}
@@ -237,15 +237,15 @@ func TestSendLootServerTrouble(t *testing.T) {
 	srv := newLootServer(t)
 	srv.status = 400
 	c := lootConfig(t, srv.URL, award(1, 1))
-	if _, notes, err := sendLoot(&c); err != nil || len(notes) != 1 || notes[0] != "The site did not take the loot awards (it answered 400)." {
+	if _, notes, err := sendLoot(&c, savedOf(c.WoW)); err != nil || len(notes) != 1 || notes[0] != "The site did not take the loot awards (it answered 400)." {
 		t.Fatalf("400: notes %q, err %v", notes, err)
 	}
 	srv.status = 401
-	if _, _, err := sendLoot(&c); !errors.Is(err, errUnlinked) {
+	if _, _, err := sendLoot(&c, savedOf(c.WoW)); !errors.Is(err, errUnlinked) {
 		t.Fatalf("401: err = %v, want errUnlinked", err)
 	}
 	c = lootConfig(t, "http://127.0.0.1:1", award(1, 1))
-	if n, notes, err := sendLoot(&c); n != 0 || notes != nil || err != nil {
+	if n, notes, err := sendLoot(&c, savedOf(c.WoW)); n != 0 || notes != nil || err != nil {
 		t.Fatalf("unreachable: %d, %q, %v", n, notes, err)
 	}
 }
@@ -257,7 +257,7 @@ func TestSendLootInBatches(t *testing.T) {
 		records = append(records, award(i, 1))
 	}
 	c := lootConfig(t, srv.URL, records...)
-	if n, _, err := sendLoot(&c); n != 120 || err != nil {
+	if n, _, err := sendLoot(&c, savedOf(c.WoW)); n != 120 || err != nil {
 		t.Fatalf("send = %d, %v", n, err)
 	}
 	var sizes []int
@@ -272,7 +272,7 @@ func TestSendLootInBatches(t *testing.T) {
 func TestSendLootNothingToSend(t *testing.T) {
 	srv := newLootServer(t)
 	c := lootConfig(t, srv.URL)
-	if n, notes, err := sendLoot(&c); n != 0 || notes != nil || err != nil || len(srv.posts) != 0 {
+	if n, notes, err := sendLoot(&c, savedOf(c.WoW)); n != 0 || notes != nil || err != nil || len(srv.posts) != 0 {
 		t.Fatalf("send = %d, %q, %v with %d posts", n, notes, err, len(srv.posts))
 	}
 }
@@ -286,26 +286,26 @@ func TestSendLootRetriesARefusalOnceADay(t *testing.T) {
 	srv := newLootServer(t)
 	srv.answer[lootKey(2)] = "refused:The master looter is not one of your characters on the site. Claim it on the Roster tab."
 	c := lootConfig(t, srv.URL, award(1, 1), award(2, 1))
-	if n, _, _ := sendLoot(&c); n != 1 || len(srv.posts) != 1 {
+	if n, _, _ := sendLoot(&c, savedOf(c.WoW)); n != 1 || len(srv.posts) != 1 {
 		t.Fatalf("first round: sent %d, %d posts", n, len(srv.posts))
 	}
 	clock = clock.Add(23*time.Hour + 59*time.Minute)
-	if _, notes, _ := sendLoot(&c); notes != nil || len(srv.posts) != 1 {
+	if _, notes, _ := sendLoot(&c, savedOf(c.WoW)); notes != nil || len(srv.posts) != 1 {
 		t.Fatalf("within a day: notes %q, %d posts", notes, len(srv.posts))
 	}
 	// A day later it goes once more, alone; refused again, it waits another day and the add-on keeps the reason.
 	clock = clock.Add(2 * time.Minute)
-	if n, notes, _ := sendLoot(&c); n != 0 || len(notes) != 1 || len(srv.posts) != 2 || strings.Join(keysIn(srv.posts[1]), ",") != lootKey(2)+"@1" {
+	if n, notes, _ := sendLoot(&c, savedOf(c.WoW)); n != 0 || len(notes) != 1 || len(srv.posts) != 2 || strings.Join(keysIn(srv.posts[1]), ",") != lootKey(2)+"@1" {
 		t.Fatalf("a day later: sent %d, notes %q, posts %q", n, notes, srv.posts)
 	}
 	clock = clock.Add(12 * time.Hour)
-	if _, _, _ = sendLoot(&c); len(srv.posts) != 2 || c.Errors["loot:"+lootKey(2)] == "" {
+	if _, _, _ = sendLoot(&c, savedOf(c.WoW)); len(srv.posts) != 2 || c.Errors["loot:"+lootKey(2)] == "" {
 		t.Fatalf("refused again: %d posts, errors %v", len(srv.posts), c.Errors)
 	}
 	// The player claimed the character: the next day the site takes it, and the refusal is gone.
 	delete(srv.answer, lootKey(2))
 	clock = clock.Add(12 * time.Hour)
-	if n, notes, _ := sendLoot(&c); n != 1 || notes != nil || len(srv.posts) != 3 {
+	if n, notes, _ := sendLoot(&c, savedOf(c.WoW)); n != 1 || notes != nil || len(srv.posts) != 3 {
 		t.Fatalf("fixed: sent %d, notes %q, %d posts", n, notes, len(srv.posts))
 	}
 	if len(c.LootRefused) != 0 || len(c.Errors) != 0 || c.LootSent[lootKey(2)].Version != 1 {
@@ -322,26 +322,26 @@ func TestSendLootPostsATakenAwardAgainAfterAWeek(t *testing.T) {
 	now = func() time.Time { return clock }
 	srv := newLootServer(t)
 	c := lootConfig(t, srv.URL, award(1, 1), award(2, 1))
-	if n, _, _ := sendLoot(&c); n != 2 || len(srv.posts) != 1 {
+	if n, _, _ := sendLoot(&c, savedOf(c.WoW)); n != 2 || len(srv.posts) != 1 {
 		t.Fatalf("first round: sent %d, %d posts", n, len(srv.posts))
 	}
 	if got := c.LootSent[lootKey(1)]; got.Version != 1 || !got.At.Equal(clock) {
 		t.Fatalf("remembered %+v, want version 1 at %v", got, clock)
 	}
 	clock = clock.Add(7*24*time.Hour - time.Minute)
-	if n, _, _ := sendLoot(&c); n != 0 || len(srv.posts) != 1 {
+	if n, _, _ := sendLoot(&c, savedOf(c.WoW)); n != 0 || len(srv.posts) != 1 {
 		t.Fatalf("within the week: sent %d, %d posts", n, len(srv.posts))
 	}
 	// The sync confirmed award 2 (the add-on dropped it); award 1 is still in the outbox a week later: it goes again.
 	writeSaved(t, c.WoW, "A", lootFile(award(1, 1)))
 	clock = clock.Add(2 * time.Minute)
-	if n, _, _ := sendLoot(&c); n != 1 || len(srv.posts) != 2 || strings.Join(keysIn(srv.posts[1]), ",") != lootKey(1)+"@1" {
+	if n, _, _ := sendLoot(&c, savedOf(c.WoW)); n != 1 || len(srv.posts) != 2 || strings.Join(keysIn(srv.posts[1]), ",") != lootKey(1)+"@1" {
 		t.Fatalf("a week later: sent %d, posts %q", n, srv.posts)
 	}
 	if got := c.LootSent[lootKey(1)]; !got.At.Equal(clock) {
 		t.Fatalf("the new post is remembered: %+v", got)
 	}
-	if n, _, _ := sendLoot(&c); n != 0 || len(srv.posts) != 2 {
+	if n, _, _ := sendLoot(&c, savedOf(c.WoW)); n != 0 || len(srv.posts) != 2 {
 		t.Fatalf("right after: sent %d, %d posts", n, len(srv.posts))
 	}
 }

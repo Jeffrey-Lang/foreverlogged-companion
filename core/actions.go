@@ -2,7 +2,6 @@ package core
 
 import (
 	"fmt"
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -44,13 +43,9 @@ type action struct {
 // order the addon wrote them. unread lists the ids of the actions the companion cannot pass on to the site: one
 // without a kind or a time it can read, or one that is too long. What a kind means is the site's to judge: every kind
 // that is a word goes on. A line without a usable id is skipped: there is nothing to answer.
-func readActions(wow string) (actions []action, unread []string) {
+func readActions(s saved) (actions []action, unread []string) {
 	seen := map[string]bool{}
-	for _, file := range savedFiles(wow) {
-		data, err := os.ReadFile(file)
-		if err != nil {
-			continue
-		}
+	for _, data := range s {
 		m := actionsPattern.FindSubmatch(data)
 		if m == nil {
 			continue

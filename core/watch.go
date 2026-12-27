@@ -1,9 +1,6 @@
 package core
 
-import (
-	"os"
-	"time"
-)
+import "time"
 
 // The game writes an addon's saved variables only at /reload and at logout. The fast loop looks every WatchEvery
 // whether a ForeverLogged.lua changed and asks for a round when one did, so what the player did in game is on the site
@@ -20,42 +17,12 @@ const WatchEvery = time.Second
 // savedSettle is how long the saved variables must have looked the same before they are read.
 const savedSettle = time.Second
 
-// fileLook is how a file looked: when it was written and how big it was.
-type fileLook struct {
-	mod  time.Time
-	size int64
-}
-
 // savedWatch remembers how the saved variables files looked. Only the fast loop touches it.
 type savedWatch struct {
 	looked bool                // false until the first look
 	files  map[string]fileLook // how each file looked at the last look
 	since  time.Time           // since when they have looked like that
 	fresh  bool                // they changed, and no round was asked for it yet
-}
-
-// lookAt notes how every account's saved variables file looks now. A file that is not there is not in it.
-func lookAt(wow string) map[string]fileLook {
-	out := map[string]fileLook{}
-	for _, f := range savedFiles(wow) {
-		if st, err := os.Stat(f); err == nil {
-			out[f] = fileLook{mod: st.ModTime(), size: st.Size()}
-		}
-	}
-	return out
-}
-
-func sameLooks(a, b map[string]fileLook) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for f, x := range a {
-		y, ok := b[f]
-		if !ok || !x.mod.Equal(y.mod) || x.size != y.size {
-			return false
-		}
-	}
-	return true
 }
 
 // look takes one look at the saved variables. It answers true once per change: when the files have looked the same for

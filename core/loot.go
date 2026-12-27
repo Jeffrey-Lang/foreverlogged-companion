@@ -3,7 +3,6 @@ package core
 import (
 	"encoding/json"
 	"fmt"
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -93,14 +92,10 @@ func decodeField(s string) string {
 }
 
 // readLoot collects the awards of every account's saved variables, each key once at its highest version.
-func readLoot(wow string) []lootRecord {
+func readLoot(s saved) []lootRecord {
 	var out []lootRecord
 	at := map[string]int{}
-	for _, file := range savedFiles(wow) {
-		b, err := os.ReadFile(file)
-		if err != nil {
-			continue
-		}
+	for _, b := range s {
 		m := lootPattern.FindSubmatch(b)
 		if m == nil {
 			continue
@@ -149,7 +144,7 @@ func splitRefusal(id string) (string, int) {
 // sendLoot posts the awards the site has not answered yet. It returns how many the site took and notes for the
 // player. Only an unlinked token is an error: loot trouble never aborts the round, and what was not answered goes
 // again next round.
-func sendLoot(c *Config) (int, []string, error) {
+func sendLoot(c *Config, s saved) (int, []string, error) {
 	if c.LootSent == nil {
 		c.LootSent = map[string]LootTaken{}
 	}
@@ -159,7 +154,7 @@ func sendLoot(c *Config) (int, []string, error) {
 	if c.Errors == nil {
 		c.Errors = map[string]string{}
 	}
-	records := readLoot(c.WoW)
+	records := readLoot(s)
 	inOutbox := map[string]int{}
 	for _, r := range records {
 		inOutbox[r.Key] = r.Version

@@ -35,7 +35,7 @@ func TestReadActions(t *testing.T) {
 		{ID: "a6b2f1c4dd40", Kind: "later.kind", At: 1798300240, Fields: []string{}},
 		{ID: "a6b2f1c8bb80", Kind: "account.remind", At: 1798300300, Fields: []string{"ashen-vale", "0"}},
 	}
-	got, unread := readActions(wow)
+	got, unread := readActions(savedOf(wow))
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("readActions =\n%+v\nwant\n%+v", got, want)
 	}
@@ -47,10 +47,10 @@ func TestReadActions(t *testing.T) {
 	}
 	writeSaved(t, wow, "A", actionsFile())
 	writeSaved(t, wow, "C", "ForeverLoggedOutbox = \"\"\r\n")
-	if got, unread := readActions(wow); len(got) != 0 || len(unread) != 0 {
+	if got, unread := readActions(savedOf(wow)); len(got) != 0 || len(unread) != 0 {
 		t.Errorf("nothing saved: %+v, %q", got, unread)
 	}
-	if got, unread := readActions(t.TempDir()); len(got) != 0 || len(unread) != 0 {
+	if got, unread := readActions(savedOf(t.TempDir())); len(got) != 0 || len(unread) != 0 {
 		t.Errorf("an empty folder: %+v, %q", got, unread)
 	}
 }

@@ -163,6 +163,12 @@ func signup(id string) string {
 	return id + "^signup^1798300000^Bronwyn^" + raidID + "^going^^15 min late"
 }
 
+// savedOf reads the saved variables of a game folder as a round does, for the tests of one reader or sender.
+func savedOf(wow string) saved {
+	s, _ := readSaved(wow, lookAt(wow))
+	return s
+}
+
 // gameFolder is a game folder with the addon in it, and settings that are saved in a temporary file.
 func gameFolder(t *testing.T) string {
 	t.Helper()

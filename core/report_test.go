@@ -27,10 +27,10 @@ func TestReadReport(t *testing.T) {
 	writeSaved(t, wow, "B", "ForeverLoggedReport = \"FR1^1.6.0~C^Ann Alt^PRIEST^60^Exsul^1800000000\"\n")
 	writeSaved(t, wow, "C", "ForeverLoggedOutbox = \"\"\n")
 	want := "FR1^1.6.0~C^Jef Dev^MAGE^60^Exsul^1800000000~FR1^1.6.0~C^Ann Alt^PRIEST^60^Exsul^1800000000"
-	if got := readReport(wow); got != want {
+	if got := readReport(savedOf(wow)); got != want {
 		t.Errorf("readReport = %q, want %q", got, want)
 	}
-	if got := readReport(t.TempDir()); got != "" {
+	if got := readReport(savedOf(t.TempDir())); got != "" {
 		t.Errorf("readReport of an empty folder = %q, want nothing", got)
 	}
 }
@@ -51,10 +51,10 @@ func TestSendReportOnlyWhenChanged(t *testing.T) {
 	wow := t.TempDir()
 	writeSaved(t, wow, "A", "ForeverLoggedReport = \"FR1^1.6.0~C^Jef Dev^MAGE^60^Exsul^1800000000\"\n")
 	c := Config{Server: srv.URL, Token: "flc_x", WoW: wow}
-	if n, _, err := sendReport(&c); err != nil || n != 1 {
+	if n, _, err := sendReport(&c, savedOf(c.WoW)); err != nil || n != 1 {
 		t.Fatalf("first send = %d, %v; want 1, nil", n, err)
 	}
-	if n, _, err := sendReport(&c); err != nil || n != 0 || posts != 1 {
+	if n, _, err := sendReport(&c, savedOf(c.WoW)); err != nil || n != 0 || posts != 1 {
 		t.Fatalf("second send = %d, %v with %d posts; want 0, nil with 1 post", n, err, posts)
 	}
 }
@@ -86,7 +86,7 @@ func TestSendReportBodyAndChange(t *testing.T) {
 	var got []string
 	srv := reportServer(t, 200, `{"saved":["Jef Dev"],"refused":[]}`, &got)
 	c := reportConfig(t, srv.URL)
-	if _, _, err := sendReport(&c); err != nil {
+	if _, _, err := sendReport(&c, savedOf(c.WoW)); err != nil {
 		t.Fatal(err)
 	}
 	if len(got) != 1 || got[0] != sample {
@@ -94,7 +94,7 @@ func TestSendReportBodyAndChange(t *testing.T) {
 	}
 	changed := sample + "~FR1^1.6.0~C^Ann Alt^PRIEST^60^Exsul^1800000000"
 	writeSaved(t, c.WoW, "A", "ForeverLoggedReport = \""+changed+"\"\n")
-	if _, _, err := sendReport(&c); err != nil || len(got) != 2 || got[1] != changed {
+	if _, _, err := sendReport(&c, savedOf(c.WoW)); err != nil || len(got) != 2 || got[1] != changed {
 		t.Fatalf("changed text: err %v, posts %q", err, got)
 	}
 }
@@ -103,7 +103,7 @@ func TestSendReportUnlinked(t *testing.T) {
 	var got []string
 	srv := reportServer(t, 401, `{}`, &got)
 	c := reportConfig(t, srv.URL)
-	if _, _, err := sendReport(&c); !errors.Is(err, errUnlinked) {
+	if _, _, err := sendReport(&c, savedOf(c.WoW)); !errors.Is(err, errUnlinked) {
 		t.Fatalf("err = %v, want errUnlinked", err)
 	}
 }
@@ -114,7 +114,7 @@ func TestSendReportRetriesOn404And500(t *testing.T) {
 		srv := reportServer(t, status, `{}`, &got)
 		c := reportConfig(t, srv.URL)
 		for i := 0; i < 2; i++ {
-			if n, notes, err := sendReport(&c); n != 0 || notes != nil || err != nil {
+			if n, notes, err := sendReport(&c, savedOf(c.WoW)); n != 0 || notes != nil || err != nil {
 				t.Fatalf("%d: send = %d, %v, %v", status, n, notes, err)
 			}
 		}
@@ -128,7 +128,7 @@ func TestSendReportRefusedByStatusIsNotRepeated(t *testing.T) {
 	var got []string
 	srv := reportServer(t, 413, `{}`, &got)
 	c := reportConfig(t, srv.URL)
-	n, notes, err := sendReport(&c)
+	n, notes, err := sendReport(&c, savedOf(c.WoW))
 	want := "The site did not take your characters (it answered 413)."
 	if n != 0 || err != nil || len(notes) != 1 || notes[0] != want {
 		t.Fatalf("send = %d, %q, %v; want 0, [%q], nil", n, notes, err, want)
@@ -136,7 +136,7 @@ func TestSendReportRefusedByStatusIsNotRepeated(t *testing.T) {
 	if c.ReportHash == "" {
 		t.Error("ReportHash not set")
 	}
-	if _, notes, _ := sendReport(&c); len(got) != 1 || notes != nil {
+	if _, notes, _ := sendReport(&c, savedOf(c.WoW)); len(got) != 1 || notes != nil {
 		t.Errorf("same text again: %d posts, notes %q; want 1 post, no notes", len(got), notes)
 	}
 }
@@ -145,7 +145,7 @@ func TestSendReportRefusedCharacters(t *testing.T) {
 	var got []string
 	srv := reportServer(t, 200, `{"saved":["A"],"refused":[{"name":"Bob","error":"not in a guild"}]}`, &got)
 	c := reportConfig(t, srv.URL)
-	n, notes, err := sendReport(&c)
+	n, notes, err := sendReport(&c, savedOf(c.WoW))
 	if n != 1 || err != nil || len(notes) != 1 || notes[0] != "A character was not saved: Bob: not in a guild" {
 		t.Fatalf("send = %d, %q, %v", n, notes, err)
 	}
@@ -153,7 +153,7 @@ func TestSendReportRefusedCharacters(t *testing.T) {
 
 func TestSendReportUnreachable(t *testing.T) {
 	c := reportConfig(t, "http://127.0.0.1:1")
-	if n, notes, err := sendReport(&c); n != 0 || notes != nil || err != nil {
+	if n, notes, err := sendReport(&c, savedOf(c.WoW)); n != 0 || notes != nil || err != nil {
 		t.Fatalf("send = %d, %v, %v; want 0, nil, nil", n, notes, err)
 	}
 	if c.ReportHash != "" {
