@@ -250,41 +250,62 @@ func TestTheDataFileIsRewrittenLessOftenWhenNobodyPlays(t *testing.T) {
 	}
 }
 
-// With the turns of both loops: while the site answers, the moment in the data file is never far behind, the file is
-// rewritten for it at most once a minute, and the log says "Updated the addon" only for the first write. When the site
-// stops answering, the moment stays where it was.
+// With the turns of both loops, while the game runs. As long as the site answers, the moment in the data file is never
+// far behind and never later than the site's last answer, the file is rewritten for it at most once a minute, and the
+// log says "Updated the addon" only for the first write. While the companion cannot really check, the moment stands
+// still, in the file and in what the companion remembers to write next: when the site is down, and when the site's
+// stamp answers but its text cannot be fetched.
 func TestTheDataFileSaysWhenTheCompanionLastChecked(t *testing.T) {
 	s := newFakeSite(t)
 	s.stamp = "A"
 	clock := setClock(t, stampNow)
 	e, wow := siteEngine(t, s.URL)
+	defer func(old func() (running, error)) { programs = old }(programs)
+	programs = func() (running, error) { return running{paths: []string{filepath.Join(wow, "Wow")}}, nil }
 	gameWrites(t, wow, "A", actionsFile(), stampNow.Add(-time.Hour))
 	e.round()
-	at, last := stampNow, dataOf(t, wow)
-	var written []time.Duration // when the file was rewritten, counted from the start
-	// turns takes a turn of the fast loop every second, and a round when one is asked for and every 30 seconds.
-	turns := func(d time.Duration) {
-		t.Helper()
-		for end := at.Add(d); at.Before(end); {
-			at = at.Add(time.Second)
-			*clock = at
-			e.tick(at)
-			if !poked(e) && at.Sub(stampNow)%Interval != 0 {
-				continue
-			}
+	at := stampNow
+	answered := stampNow // when the site last answered a request for its stamp or its text
+	// turn takes a turn of the fast loop a second later, and a round when one is asked for and every 30 seconds.
+	turn := func() {
+		at = at.Add(time.Second)
+		*clock = at
+		asked := s.hits(stampPath) + s.hits(syncPath)
+		e.tick(at)
+		if poked(e) || at.Sub(stampNow)%Interval == 0 {
 			e.round()
-			if file := dataOf(t, wow); file != last {
-				if withoutTimes(file) != withoutTimes(last) {
-					t.Fatalf("more than the moment changed after %v", at.Sub(stampNow))
-				}
-				written, last = append(written, at.Sub(stampNow)), file
-			}
-			if behind := at.Unix() - checkedIn(last); behind < 0 || behind > 90 {
-				t.Fatalf("after %v the moment in the data file is %d seconds behind", at.Sub(stampNow), behind)
-			}
+		}
+		if s.hits(stampPath)+s.hits(syncPath) > asked {
+			answered = at
 		}
 	}
-	turns(10 * time.Minute)
+	// remembered is the moment the companion would write next: what it remembers of its last check.
+	remembered := func() int64 {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		return e.checked.Unix()
+	}
+	// behind is how many seconds the moment in the data file lies before now.
+	behind := func() int64 { return at.Unix() - checkedIn(dataOf(t, wow)) }
+
+	// The site answers.
+	last := dataOf(t, wow)
+	var written []time.Duration // when the file was rewritten, counted from the start
+	for end := at.Add(10 * time.Minute); at.Before(end); {
+		turn()
+		if file := dataOf(t, wow); file != last {
+			if withoutTimes(file) != withoutTimes(last) {
+				t.Fatalf("more than the moment changed after %v", at.Sub(stampNow))
+			}
+			written, last = append(written, at.Sub(stampNow)), file
+		}
+		if got := behind(); got > 90 {
+			t.Fatalf("after %v the moment in the data file is %d seconds behind", at.Sub(stampNow), got)
+		}
+		if late := checkedIn(last) - answered.Unix(); late > 0 {
+			t.Fatalf("after %v the data file says the companion checked %d seconds after the site's last answer", at.Sub(stampNow), late)
+		}
+	}
 	for i := 1; i < len(written); i++ {
 		if written[i]-written[i-1] < time.Minute {
 			t.Fatalf("the file was rewritten twice within a minute: after %v", written)
@@ -293,19 +314,96 @@ func TestTheDataFileSaysWhenTheCompanionLastChecked(t *testing.T) {
 	if len(written) < 8 || hasLog(e, "Updated the addon. Type /reload in game to see it.") != 1 {
 		t.Fatalf("rewritten after %v; log %v", written, logTexts(e))
 	}
-	// The site stops answering: from then on the companion did not check, and the file never says it did.
-	s.set(func() { s.status[stampPath], s.status[syncPath] = 500, 500 })
-	stopped := at
-	for end := at.Add(10 * time.Minute); at.Before(end); {
-		at = at.Add(time.Second)
-		*clock = at
-		e.tick(at)
-		if poked(e) || at.Sub(stampNow)%Interval == 0 {
-			e.round()
+
+	// still is a while in which the companion cannot really check: the moment does not move, in the file (nothing in
+	// it does) or in what the companion remembers.
+	still := func(d time.Duration, when string) {
+		t.Helper()
+		from, file, memory := at, dataOf(t, wow), remembered()
+		for end := at.Add(d); at.Before(end); {
+			turn()
+			if got := dataOf(t, wow); got != file {
+				t.Fatalf("%s: %v later the data file says the companion checked %d seconds after it last did", when, at.Sub(from), checkedIn(got)-checkedIn(file))
+			}
+			if got := remembered(); got != memory {
+				t.Fatalf("%s: %v later the companion remembers a check %d seconds after its last one", when, at.Sub(from), got-memory)
+			}
 		}
 	}
-	if got := checkedIn(dataOf(t, wow)); got > stopped.Unix() || stopped.Unix()-got > 90 {
-		t.Fatalf("ten minutes after the site stopped answering the data file says the last check was %d seconds after that", got-stopped.Unix())
+	// The site is down.
+	s.set(func() { s.status[stampPath], s.status[syncPath] = 503, 503 })
+	still(10*time.Minute, "the site is down")
+	if st := e.State(); st.Status != "error" {
+		t.Fatalf("the site is down, and the status is %q", st.Status)
+	}
+	// It is back: the next round checks, and the file says so.
+	s.set(func() { delete(s.status, stampPath); delete(s.status, syncPath) })
+	for i := 0; i < 30; i++ {
+		turn()
+	}
+	if got := behind(); got < 0 || got > 30 || e.State().Status != "ok" {
+		t.Fatalf("half a minute after the site came back the moment in the data file is %d seconds behind (status %q)", got, e.State().Status)
+	}
+	for i := 0; i < 5*60; i++ { // the stamp is asked again, some minutes after it failed
+		turn()
+	}
+	if e.stamp != "A" || e.site.stamp != "A" || behind() > 90 {
+		t.Fatalf("five minutes later: stamp %q, the text's stamp %q, the moment %d seconds behind", e.stamp, e.site.stamp, behind())
+	}
+
+	// The site's stamp answers, but its text cannot be fetched. Until the companion wants the text (it fetches it every
+	// five minutes, whatever the stamp says) an answer of the stamp is a real check, and the moment goes on.
+	s.set(func() { s.status[syncPath] = 503 })
+	for from := at; e.State().Status == "ok"; {
+		if at.Sub(from) > FullEvery+Interval {
+			t.Fatal("the companion never tried to fetch the text")
+		}
+		turn()
+	}
+	// From the fetch that failed on, the companion is not in sync: the moment stands still, however often the stamp
+	// answers that nothing changed...
+	asks := s.hits(stampPath)
+	still(5*time.Minute, "the stamp answers and the text cannot be fetched")
+	if got := s.hits(stampPath) - asks; got < 50 {
+		t.Fatalf("the stamp was asked %d times in those five minutes: it was no part of this", got)
+	}
+	// ...and also when it answers that something did change.
+	s.set(func() { s.stamp, s.text = "B", "FS1^1800000900^Tamsin\ng^ashen-vale^Ashen Vale^officer^1" })
+	still(5*time.Minute, "the stamp says that something changed and the text cannot be fetched")
+	// The text can be fetched again: the file has what changed, and the moment of that fetch.
+	s.set(func() { delete(s.status, syncPath) })
+	for i := 0; i < 30; i++ {
+		turn()
+	}
+	if got := behind(); got < 0 || got > 30 || !strings.Contains(dataOf(t, wow), "^officer^1") {
+		t.Fatalf("half a minute after the text came back the moment is %d seconds behind; CompanionData.lua = %q", got, dataOf(t, wow))
+	}
+}
+
+// A round that asks the site nothing (the stamp was the text's, and the text is young) is no check: the moment in the
+// data file stays that of the last answer of the site, however many such rounds go by.
+func TestARoundThatAsksTheSiteNothingIsNoCheck(t *testing.T) {
+	s := newFakeSite(t)
+	s.stamp = "A"
+	clock := setClock(t, stampNow)
+	e, wow := siteEngine(t, s.URL)
+	e.round() // the stamp, then the text: a check
+	for d := Interval; d <= 4*Interval; d += Interval {
+		*clock = stampNow.Add(d)
+		e.round()
+	}
+	if s.asked() != "stamp sync" {
+		t.Fatalf("the rounds asked the site: %q", s.asked())
+	}
+	if got := checkedIn(dataOf(t, wow)); got != stampNow.Unix() {
+		t.Fatalf("after two minutes of rounds that asked nothing, the data file says the companion checked %d seconds after it did", got-stampNow.Unix())
+	}
+	// The stamp answers that nothing changed: that is a check, and the next round writes when it was.
+	e.stampTick(stampNow.Add(4*Interval + 5*time.Second))
+	*clock = stampNow.Add(5 * Interval)
+	e.round()
+	if got, want := checkedIn(dataOf(t, wow)), stampNow.Add(4*Interval+5*time.Second).Unix(); got != want {
+		t.Fatalf("after the stamp's answer the data file says %d, want the moment of that answer: %d", got, want)
 	}
 }
 
