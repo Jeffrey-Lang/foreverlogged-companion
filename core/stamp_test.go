@@ -65,9 +65,9 @@ func TestCycleFetchesTheTextOnlyWhenItIsNeeded(t *testing.T) {
 	}
 }
 
-// The addon shows the player when the companion last checked with the site. That moment is in the data file, and the
-// file is rewritten for it at most once a minute: only that number changes, also not the time in the site's text,
-// which stays the time of the last change. Nothing is said in the log for it.
+// The addon shows the player when the companion last checked with the site. That moment is in the data file, and
+// while somebody plays (plan.lively) the file is rewritten for it at most once a minute: only that number changes,
+// also not the time in the site's text, which stays the time of the last change. Nothing is said in the log for it.
 func TestCycleWritesWhenTheCompanionLastChecked(t *testing.T) {
 	s := newFakeSite(t)
 	s.stamp = "A"
@@ -85,12 +85,12 @@ func TestCycleWritesWhenTheCompanionLastChecked(t *testing.T) {
 	}
 	// The fast loop asked the stamp half a minute later: not a minute yet, so the file stays.
 	*clock = stampNow.Add(30 * time.Second)
-	if r, err := cycle(&c, &site, plan{stamp: "A", checked: *clock}); err != nil || r.changed || r.fetched || dataOf(t, wow) != first {
+	if r, err := cycle(&c, &site, plan{stamp: "A", checked: *clock, lively: true}); err != nil || r.changed || r.fetched || dataOf(t, wow) != first {
 		t.Fatalf("half a minute later: %+v, %v", r, err)
 	}
 	// A minute after the moment in the file: that number is replaced, and nothing else.
 	*clock = stampNow.Add(60 * time.Second)
-	r, err := cycle(&c, &site, plan{stamp: "A", checked: *clock})
+	r, err := cycle(&c, &site, plan{stamp: "A", checked: *clock, lively: true})
 	if err != nil || r.changed || r.fetched {
 		t.Fatalf("a minute later: %+v, %v", r, err)
 	}
@@ -101,7 +101,7 @@ func TestCycleWritesWhenTheCompanionLastChecked(t *testing.T) {
 	// and nothing else is new, so the text in the file keeps the time of the last change.
 	*clock = stampNow.Add(FullEvery)
 	s.set(func() { s.text = strings.Replace(s.text, "FS1^1800000000^", "FS1^1800000300^", 1) })
-	r, err = cycle(&c, &site, plan{stamp: "A", checked: stampNow.Add(4 * time.Minute)})
+	r, err = cycle(&c, &site, plan{stamp: "A", checked: stampNow.Add(4 * time.Minute), lively: true})
 	if err != nil || !r.fetched || r.changed {
 		t.Fatalf("a fetch that brought nothing new: %+v, %v", r, err)
 	}
@@ -124,6 +124,129 @@ func TestCycleWritesWhenTheCompanionLastChecked(t *testing.T) {
 	r, err = cycle(&c, &site, plan{stamp: "C", checked: *clock})
 	if err != nil || !r.changed || r.textSame || r.user != "Tamsin the Bold" || !strings.Contains(dataOf(t, wow), "\nFS1^1800000310^Tamsin the Bold\n") {
 		t.Fatalf("another display name: %+v, %v, CompanionData.lua = %q", r, err, dataOf(t, wow))
+	}
+}
+
+// A data file that is rewritten every minute, day and night, gives a backup or a cloud folder of the AddOns folder a
+// new version every minute, also while the game is closed. So the moment of the last check is kept to the minute only
+// while somebody plays (plan.lively: the game runs or there was a sign of the player, which also decides how often the
+// stamp is asked). Otherwise the file is rewritten for it once every ten minutes.
+func TestCycleWritesTheLastCheckLessOftenWhenNobodyPlays(t *testing.T) {
+	s := newFakeSite(t)
+	s.stamp = "A"
+	wow := gameFolder(t)
+	clock := setClock(t, stampNow)
+	c := Config{Server: s.URL, Token: "flc_x", WoW: wow, Errors: map[string]string{}}
+	var site siteText
+	checked := func(d time.Duration) string {
+		return fmt.Sprintf("\nForeverLoggedChecked = %d\n", stampNow.Add(d).Unix())
+	}
+	if _, err := cycle(&c, &site, plan{}); err != nil {
+		t.Fatal(err)
+	}
+	first := dataOf(t, wow)
+	// round is a round d after the start that was told the companion checked just now, and whether somebody plays. It
+	// answers the data file as it is afterwards.
+	round := func(d time.Duration, lively bool) string {
+		t.Helper()
+		*clock = stampNow.Add(d)
+		if r, err := cycle(&c, &site, plan{stamp: "A", checked: *clock, lively: lively}); err != nil || r.changed {
+			t.Fatalf("%v after the start: %+v, %v", d, r, err)
+		}
+		return dataOf(t, wow)
+	}
+	for _, d := range []time.Duration{time.Minute, 4 * time.Minute, 10*time.Minute - time.Second} {
+		if round(d, false) != first {
+			t.Fatalf("nobody plays, and the data file was rewritten %v after the start", d)
+		}
+	}
+	// Ten minutes after the moment in the file: that number is replaced, and nothing else.
+	if got, want := round(10*time.Minute, false), strings.Replace(first, checked(0), checked(10*time.Minute), 1); got != want {
+		t.Fatalf("ten minutes after the start, CompanionData.lua =\n%s\nwant\n%s", got, want)
+	}
+	tenth := dataOf(t, wow)
+	if round(19*time.Minute, false) != tenth {
+		t.Fatal("nobody plays, and the data file was rewritten nine minutes after the last time")
+	}
+	// The player shows up: from then on the moment is a minute old at most.
+	if got, want := round(19*time.Minute+time.Second, true), strings.Replace(first, checked(0), checked(19*time.Minute+time.Second), 1); got != want {
+		t.Fatalf("with a player, CompanionData.lua =\n%s\nwant\n%s", got, want)
+	}
+	shown := dataOf(t, wow)
+	if round(20*time.Minute, true) != shown {
+		t.Fatal("somebody plays, and the data file was rewritten twice within a minute")
+	}
+	if round(20*time.Minute+time.Second, true) == shown {
+		t.Fatal("somebody plays, and the moment in the data file is more than a minute old")
+	}
+}
+
+// With the turns of both loops, through a day in short: the start, an hour in which nobody plays, and the game being
+// started. The moment in the data file is kept to the minute while somebody plays and to ten minutes otherwise, and
+// nothing else in the file changes meanwhile.
+func TestTheDataFileIsRewrittenLessOftenWhenNobodyPlays(t *testing.T) {
+	s := newFakeSite(t)
+	s.stamp = "A"
+	clock := setClock(t, stampNow)
+	e, wow := siteEngine(t, s.URL)
+	var list []string
+	defer func(old func() (running, error)) { programs = old }(programs)
+	programs = func() (running, error) { return running{paths: append([]string{"/sbin/launchd"}, list...)}, nil }
+	gameWrites(t, wow, "A", actionsFile(), stampNow.Add(-time.Hour))
+	e.round()
+	at, last := stampNow, dataOf(t, wow)
+	// moments takes a turn of the fast loop every second for a while, and a round when one is asked for and every 30
+	// seconds. It answers the moments of the last check that were written into the data file meanwhile, and fails
+	// when the moment in the file gets further behind than it may.
+	moments := func(d time.Duration, behind time.Duration) []int64 {
+		t.Helper()
+		var out []int64
+		for end := at.Add(d); at.Before(end); {
+			at = at.Add(time.Second)
+			*clock = at
+			e.tick(at)
+			if !poked(e) && at.Sub(stampNow)%Interval != 0 {
+				continue
+			}
+			e.round()
+			if file := dataOf(t, wow); file != last {
+				if withoutTimes(file) != withoutTimes(last) {
+					t.Fatalf("more than the moment changed after %v", at.Sub(stampNow))
+				}
+				out, last = append(out, checkedIn(file)), file
+			}
+			if got := at.Unix() - checkedIn(last); got < 0 || got > int64(behind/time.Second) {
+				t.Fatalf("after %v the moment in the data file is %d seconds behind", at.Sub(stampNow), got)
+			}
+		}
+		return out
+	}
+	// apart is the least time between two moments that followed each other.
+	apart := func(moments []int64) time.Duration {
+		least := time.Duration(1 << 62)
+		for i := 1; i < len(moments); i++ {
+			if d := time.Duration(moments[i]-moments[i-1]) * time.Second; d < least {
+				least = d
+			}
+		}
+		return least
+	}
+	// The start is a sign of the player: for a quarter of an hour the moment is kept to the minute.
+	if got := moments(livelyFor, 90*time.Second); len(got) < 12 || apart(got) < time.Minute {
+		t.Fatalf("the first quarter of an hour: %d moments, %v apart at least", len(got), apart(got))
+	}
+	// Then nobody plays, for more than an hour: six times an hour is enough.
+	if got := moments(64*time.Minute, 11*time.Minute+30*time.Second); len(got) < 5 || len(got) > 7 || apart(got) < 10*time.Minute {
+		t.Fatalf("an hour in which nobody plays: %d moments, %v apart at least", len(got), apart(got))
+	}
+	// The player starts the game: within a minute the moment is fresh again, and it stays so.
+	list = []string{filepath.Join(wow, "Wow")}
+	moments(time.Minute, 11*time.Minute+30*time.Second)
+	if got := moments(10*time.Minute, 90*time.Second); len(got) < 8 || apart(got) < time.Minute {
+		t.Fatalf("ten minutes of play: %d moments, %v apart at least", len(got), apart(got))
+	}
+	if n := hasLog(e, "Updated the addon. Type /reload in game to see it."); n != 1 {
+		t.Fatalf("the log says %d times that the addon was updated, want only for the first write: %v", n, logTexts(e))
 	}
 }
 

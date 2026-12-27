@@ -390,10 +390,13 @@ func dataFile(text string, c Config, checked time.Time) string {
 }
 
 // checkedKey is what stands in front of the moment of the last check in the data file, from the end of the line
-// before it. checkedEvery is how old that moment may get before the file is rewritten for it alone.
+// before it. checkedEvery is how old that moment may get before the file is rewritten for it alone, while the game
+// runs or there was a sign of the player; checkedQuiet is how old otherwise. A file that is rewritten every minute, day
+// and night, gives a backup or a cloud folder of the AddOns folder a new version every minute for nobody.
 const (
 	checkedKey   = "\nForeverLoggedChecked = "
 	checkedEvery = time.Minute
+	checkedQuiet = 10 * time.Minute
 )
 
 // digits finds the run of digits that starts at from.
@@ -560,6 +563,9 @@ type plan struct {
 	// checked is when the companion last checked with the site with success, as far as the engine knows: the data file
 	// tells the addon. A fetch in this round is later still.
 	checked time.Time
+	// lively: the game runs or there was a sign of the player (stamp.go). The moment of the last check in the data file
+	// is then kept to the minute (checkedEvery), and else to ten minutes (checkedQuiet).
+	lively bool
 }
 
 // sendSaved is the game-to-site half of a round: the signups of the old outbox, the actions, the character report and
@@ -727,15 +733,19 @@ func cycle(c *Config, site *siteText, p plan) (result, error) {
 	old, _ := os.ReadFile(path)
 	// Only the times differ: leave the file, or it would be rewritten every round.
 	r.changed = withoutTimes(string(old)) != withoutTimes(fresh)
+	stale := checkedQuiet
+	if p.lively {
+		stale = checkedEvery
+	}
 	switch {
 	case r.changed:
 		if err := writeFile(path, fresh); err != nil {
 			return r, fmt.Errorf("Could not write to the addon folder: %v", err)
 		}
-	case checked.Unix()-checkedIn(string(old)) >= int64(checkedEvery/time.Second):
-		// Nothing changed, and the moment of the last check in the file is a minute old: only that number is replaced.
-		// The time in the site's text stays the time of the last change. When the file cannot be written now, the next
-		// round tries again: nothing is lost.
+	case checked.Unix()-checkedIn(string(old)) >= int64(stale/time.Second):
+		// Nothing changed, and the moment of the last check in the file is a minute old while somebody plays, or ten
+		// minutes while nobody does: only that number is replaced. The time in the site's text stays the time of the
+		// last change. When the file cannot be written now, the next round tries again: nothing is lost.
 		_ = writeFile(path, withChecked(string(old), checked))
 	}
 	return r, nil
@@ -945,7 +955,7 @@ func (e *Engine) State() State {
 	s.Every = int(Interval / time.Second)
 	if e.stamp != "" {
 		s.Every = int(stampQuiet / time.Second)
-		if e.gameRuns || now().Sub(e.signAt) < livelyFor {
+		if e.lively(now()) {
 			s.Every = int(MarksEvery / time.Second)
 		}
 	}
@@ -1186,6 +1196,7 @@ func (e *Engine) round() {
 	if changed {
 		e.signAt = now() // the game wrote: the player is around
 	}
+	p.lively = e.lively(now())
 	e.mu.Unlock()
 	p.busy = !rest
 

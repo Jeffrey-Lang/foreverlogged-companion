@@ -42,6 +42,13 @@ const (
 	stampQuiet = 60 * time.Second
 )
 
+// lively tells whether somebody plays or is around at that moment: the game runs, or the last sign of the game or the
+// player is less than livelyFor ago. It decides how often the stamp is asked, and how fresh the moment of the last
+// check is kept in the data file (cycle in core.go). Call with the lock held.
+func (e *Engine) lively(at time.Time) bool {
+	return e.gameRuns || at.Sub(e.signAt) < livelyFor
+}
+
 // stampTimeout is how long the site may take to answer its stamp: much shorter than for the other requests, because
 // the fast loop, which also looks at the saved variables, waits for it.
 var stampTimeout = 10 * time.Second
@@ -81,7 +88,7 @@ func (e *Engine) stampTick(now time.Time) {
 	e.mu.Lock()
 	wow, server, token := e.cfg.WoW, e.cfg.Server, e.cfg.Token
 	off := now.Before(e.stampOff)
-	lively := e.gameRuns || now.Sub(e.signAt) < livelyFor
+	lively := e.lively(now)
 	e.mu.Unlock()
 	if wow == "" || token == "" || off {
 		return
