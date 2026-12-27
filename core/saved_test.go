@@ -3,6 +3,7 @@ package core
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -45,6 +46,46 @@ func TestSavedFilesInAFolderWithBrackets(t *testing.T) {
 	// A folder without the game's accounts has none.
 	if got := savedFiles(t.TempDir()); len(got) != 0 {
 		t.Fatalf("an empty folder: %q", got)
+	}
+}
+
+// What may be an account's folder: a folder, and also a link to one. On Windows a junction, which players use to share
+// one account folder between two installations, shows as neither a folder nor a symlink: it is looked into as well.
+// Only a plain file is certainly no account.
+func TestWhatMayBeAnAccountsFolder(t *testing.T) {
+	for mode, want := range map[fs.FileMode]bool{
+		fs.ModeDir:       true,
+		fs.ModeSymlink:   true,
+		fs.ModeIrregular: true, // a junction on Windows
+		0:                false,
+	} {
+		if got := mayBeAccount(mode); got != want {
+			t.Errorf("mayBeAccount(%v) = %v, want %v", mode, got, want)
+		}
+	}
+	if runtime.GOOS == "windows" {
+		return // making a link needs special rights there
+	}
+	// An account folder that is a link to a folder elsewhere is read like any other.
+	wow := t.TempDir()
+	elsewhere := filepath.Join(t.TempDir(), "SHARED")
+	if err := os.MkdirAll(filepath.Join(elsewhere, "SavedVariables"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(elsewhere, "SavedVariables", "ForeverLogged.lua"), []byte(actionsFile(signup("a1"))), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(wow, "WTF", "Account"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(elsewhere, filepath.Join(wow, "WTF", "Account", "SHARED")); err != nil {
+		t.Fatal(err)
+	}
+	if got := savedFiles(wow); !reflect.DeepEqual(got, []string{savedPath(wow, "SHARED")}) {
+		t.Fatalf("savedFiles = %q", got)
+	}
+	if actions, _ := readActions(savedOf(wow)); len(actions) != 1 {
+		t.Fatalf("the actions of a linked account folder: %+v", actions)
 	}
 }
 

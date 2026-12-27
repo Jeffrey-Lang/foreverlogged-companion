@@ -54,8 +54,8 @@ func accountFiles(wow string) (files []string, looks map[string]fileLook) {
 		looks[dir] = fileLook{unread: whyUnread(err)}
 	}
 	for _, a := range accounts {
-		if !a.IsDir() && a.Type()&fs.ModeSymlink == 0 {
-			continue // a plain file: no account's folder
+		if !mayBeAccount(a.Type()) {
+			continue
 		}
 		file := filepath.Join(dir, a.Name(), "SavedVariables", "ForeverLogged.lua")
 		st, err := os.Stat(file)
@@ -69,6 +69,11 @@ func accountFiles(wow string) (files []string, looks map[string]fileLook) {
 	}
 	return files, looks
 }
+
+// mayBeAccount tells whether an entry of the folder with the accounts may be an account's folder, by its type: a
+// folder, or anything that may lead to one (a link; on Windows a junction, which shows as neither a folder nor a
+// link). A plain file is none, and is not looked into.
+func mayBeAccount(entry fs.FileMode) bool { return !entry.IsRegular() }
 
 // savedFiles lists the saved variables file of every account that has one, in the order of the account names.
 func savedFiles(wow string) []string {
