@@ -411,7 +411,8 @@ func TestCycleSendsLootAndWritesRefusals(t *testing.T) {
 	writeSaved(t, wow, "A", lootFile(award(1, 1)))
 	t.Setenv("FOREVERLOGGED_CONFIG", filepath.Join(t.TempDir(), "companion.json"))
 	c := Config{Server: srv.URL, Token: "flc_x", WoW: wow, Errors: map[string]string{}}
-	r, err := cycle(&c)
+	var site siteText
+	r, err := cycle(&c, &site, plan{})
 	if err != nil || r.looted != 0 || len(r.lootNotes) != 1 || lootPosts != 1 {
 		t.Fatalf("cycle = %+v, %v with %d loot posts", r, err, lootPosts)
 	}
@@ -420,7 +421,7 @@ func TestCycleSendsLootAndWritesRefusals(t *testing.T) {
 		t.Fatalf("CompanionData.lua = %q", data)
 	}
 	// The next round sends nothing and keeps the line.
-	if _, err := cycle(&c); err != nil || lootPosts != 1 {
+	if _, err := cycle(&c, &site, plan{}); err != nil || lootPosts != 1 {
 		t.Fatalf("second round: %v with %d loot posts", err, lootPosts)
 	}
 	data, _ = os.ReadFile(filepath.Join(addon, "CompanionData.lua"))

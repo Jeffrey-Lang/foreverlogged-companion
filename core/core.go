@@ -398,16 +398,27 @@ type result struct {
 	reportNotes []string
 	looted      int
 	lootNotes   []string
+	// fetched: this round fetched the site's text. When it asked the site's stamp first (stampAsked): what the site
+	// answered ("" for none) and whether it has no stamps at all.
+	fetched    bool
+	stampAsked bool
+	stamp      string
+	noStamps   bool
 }
 
-// cycle is one round: send what the addon saved, fetch what the site has, write it for the addon.
-func cycle(c *Config) (result, error) {
-	var r result
-	addon := filepath.Join(c.WoW, "Interface", "AddOns", "ForeverLogged")
-	if _, err := os.Stat(filepath.Join(addon, "ForeverLogged.toc")); err != nil {
-		return r, errNoAddon
-	}
+// plan is what the engine asks of one round.
+type plan struct {
+	// fetch: fetch the site's text whatever its stamp says (the first round, "Sync now", the round after trouble).
+	fetch bool
+	// stamp is the site's stamp as it answered last, "" when it gave none: then every round fetches, as before 1.7.0.
+	// noStamps: the site said it has no stamps at all, so the round does not ask for one either.
+	stamp    string
+	noStamps bool
+}
 
+// sendSaved is the game-to-site half of a round: the signups of the outbox, the character report and the loot awards.
+// It returns an error only for what stops the round.
+func sendSaved(c *Config, r *result) error {
 	acked := map[string]bool{}
 	for _, id := range c.Acked {
 		acked[id] = true
@@ -430,13 +441,13 @@ func cycle(c *Config) (result, error) {
 		}
 		status, err := call("POST", c.Server+"/api/companion/outbox", c.Token, map[string]any{"entries": send}, &res)
 		if err != nil {
-			return r, fmt.Errorf("The site could not be reached. Check your internet connection.")
+			return fmt.Errorf("The site could not be reached. Check your internet connection.")
 		}
 		if status == 401 {
-			return r, errUnlinked
+			return errUnlinked
 		}
 		if status != 200 {
-			return r, fmt.Errorf("Sending signups failed (the site answered %d).", status)
+			return fmt.Errorf("Sending signups failed (the site answered %d).", status)
 		}
 		for _, x := range res.Results {
 			c.Acked = append(c.Acked, x.ID)
@@ -463,32 +474,59 @@ func cycle(c *Config) (result, error) {
 
 	reported, notes, err := sendReport(c)
 	if err != nil {
-		return r, err
+		return err
 	}
 	r.reported, r.reportNotes = reported, notes
 	_ = saveConfig(*c)
 
 	looted, lootNotes, err := sendLoot(c)
 	if err != nil {
-		return r, err
+		return err
 	}
 	r.looted, r.lootNotes = looted, lootNotes
 	_ = saveConfig(*c)
+	return nil
+}
 
-	var sync struct{ Text string }
-	status, err := call("GET", c.Server+"/api/companion/sync", c.Token, nil, &sync)
-	if err != nil {
-		return r, fmt.Errorf("The site could not be reached. Check your internet connection.")
+// cycle is one round: send what the addon saved, fetch what the site has when that is needed, write it for the addon.
+// The site's text is fetched in the first round and when the plan says so, when this round sent the site something,
+// when the site's stamp is not the one the text was fetched with (or the site gave none), and every FullEvery.
+func cycle(c *Config, site *siteText, p plan) (result, error) {
+	var r result
+	addon := filepath.Join(c.WoW, "Interface", "AddOns", "ForeverLogged")
+	if _, err := os.Stat(filepath.Join(addon, "ForeverLogged.toc")); err != nil {
+		return r, errNoAddon
 	}
-	if status == 401 {
-		return r, errUnlinked
+	if err := sendSaved(c, &r); err != nil {
+		return r, err
 	}
-	if status != 200 || !strings.HasPrefix(sync.Text, "FS1^") {
-		return r, fmt.Errorf("Reading from the site failed (the site answered %d).", status)
+
+	told := r.sent+r.reported+r.looted > 0
+	if p.fetch || site.text == "" || told || p.stamp == "" || p.stamp != site.stamp || !now().Before(site.at.Add(FullEvery)) {
+		// The stamp is asked before the text: a change during the fetch then shows as another stamp.
+		stamp := ""
+		if !p.noStamps {
+			var status int
+			stamp, status = getStamp(c.Server, c.Token)
+			r.stampAsked, r.stamp, r.noStamps = true, stamp, status == 404
+		}
+		var sync struct{ Text string }
+		status, err := call("GET", c.Server+"/api/companion/sync", c.Token, nil, &sync)
+		if err != nil {
+			return r, fmt.Errorf("The site could not be reached. Check your internet connection.")
+		}
+		if status == 401 {
+			return r, errUnlinked
+		}
+		if status != 200 || !strings.HasPrefix(sync.Text, "FS1^") {
+			return r, fmt.Errorf("Reading from the site failed (the site answered %d).", status)
+		}
+		*site = siteText{text: sync.Text, stamp: stamp, at: now()}
+		r.fetched = true
 	}
-	r.user, r.guilds = summary(sync.Text)
+	r.user, r.guilds = summary(site.text)
 	path := filepath.Join(addon, "CompanionData.lua")
-	fresh := dataFile(sync.Text, *c)
+	fresh := dataFile(site.text, *c)
 	old, _ := os.ReadFile(path)
 	// Only the time differs: leave the file, or it would be rewritten every round.
 	r.changed = withoutStamp(string(old)) != withoutStamp(fresh)
@@ -825,7 +863,9 @@ func (e *Engine) round() {
 	}
 	e.mu.Unlock()
 
-	r, err := cycle(&cfg)
+	// The engine does not ask the site's stamp yet: every round fetches the text, as before.
+	var site siteText
+	r, err := cycle(&cfg, &site, plan{noStamps: true})
 
 	e.mu.Lock()
 	// The player may have unlinked, changed folder or pointed the companion at another site while the round ran: then
