@@ -29,9 +29,13 @@ import (
 )
 
 // Version is a variable so a test build can pretend to be an older one (-ldflags "-X ...core.Version=1.0.0").
-var Version = "1.7.0"
+var Version = "1.7.1"
 
-const DefaultServer = "https://forever-logged.jefdev.nl"
+// DefaultServer is the site's own address. FirstServer is where the site lived until 28 December 2026: it still
+// answers the companion, and a companion that has it in its settings moves to DefaultServer at its next start
+// (loadConfig).
+const DefaultServer = "https://foreverlogged.com"
+const FirstServer = "https://forever-logged.jefdev.nl"
 const Interval = 30 * time.Second
 
 // linkPoll is how often a waiting link asks the site whether its code was approved.
@@ -128,7 +132,9 @@ func loadConfig() Config {
 	if c.LootRefused == nil {
 		c.LootRefused = map[string]LootRefusal{}
 	}
-	if c.Server == "" {
+	// The site moved (FirstServer). It is the same site at another address, so the link with the account and what was
+	// already sent stay valid: only the address changes, and nothing is forgotten as SetServer does for another site.
+	if c.Server == "" || c.Server == FirstServer {
 		c.Server = DefaultServer
 	}
 	return c

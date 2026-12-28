@@ -1,6 +1,6 @@
 # ForeverLogged Companion
 
-A small desktop app for Windows and macOS that keeps the **ForeverLogged** World of Warcraft addon in step with the [ForeverLogged site](https://forever-logged.jefdev.nl).
+A small desktop app for Windows and macOS that keeps the **ForeverLogged** World of Warcraft addon in step with the [ForeverLogged site](https://foreverlogged.com).
 
 A WoW addon cannot reach the internet. The companion runs next to the game and does that part:
 
@@ -11,7 +11,7 @@ It has a dashboard that shows whether it is in sync, a settings tab, and an icon
 
 ## Download
 
-Get the latest version from the [releases page](https://github.com/Jeffrey-Lang/foreverlogged-companion/releases/latest), or from the [addon page of the site](https://forever-logged.jefdev.nl/addon), which also has the step-by-step guide.
+Get the latest version from the [releases page](https://github.com/Jeffrey-Lang/foreverlogged-companion/releases/latest), or from the [addon page of the site](https://foreverlogged.com/addon), which also has the step-by-step guide.
 
 - **Windows 10 or newer:** run `ForeverLogged-Companion-Setup.exe`. It installs for your user only, without an administrator prompt, adds a Start menu entry and installs Microsoft Edge WebView2 if your system lacks it. Remove it again under "Installed apps" in Windows.
 - **macOS 12 or newer** (Intel and Apple silicon): unpack `ForeverLogged-Companion-mac.zip` and move `ForeverLogged` to your Applications folder.
@@ -31,7 +31,7 @@ The companion can read what your account can see of your guilds, sign your own c
 
 ## Privacy
 
-The companion talks to the ForeverLogged site it is linked to (`https://forever-logged.jefdev.nl` unless you point it elsewhere). It sends:
+The companion talks to the ForeverLogged site it is linked to (`https://foreverlogged.com` unless you point it elsewhere). Until 28 December 2026 the site lived at `https://forever-logged.jefdev.nl`; that address still answers, and from 1.7.1 a companion that used it moves to the new one by itself, with its link to your account as it was. It sends:
 
 - the name of your computer, once, when you link it, so you can recognise it on your account page;
 - its access token with every request;
@@ -42,7 +42,7 @@ The companion talks to the ForeverLogged site it is linked to (`https://forever-
 - new in 1.6.0, if you are the site admin: the BIS places you set in game (item id, name and quality, spec, place and time).
 - new in 1.7.0: the actions you take in the addon's window: your answer to a raid (character, raid, status, spec and note), a raid you plan, change or cancel (guild, team, title, time, instance and note), and the account settings you change there (display name, main, spec, the nights you cannot raid, the raid bot's reminders on or off, the request to become a raid leader).
 
-The full privacy policy of the site, the addon and this app is at <https://forever-logged.jefdev.nl/privacy>.
+The full privacy policy of the site, the addon and this app is at <https://foreverlogged.com/privacy>.
 
 It reads the addon's own saved variables file and, for real pulls, the game's chat log (`Logs/WoWChatLog.txt`, only while chat logging is on). From the chat log it uses only the addon's real pull lines of your own characters; nothing else from it leaves your computer. To tell whether you are playing, it also looks at when that file last changed, without opening it, and, new in 1.7.0, at whether the game runs: every 30 seconds it reads the names of the running programs. On Windows it reads only the name of each program (such as `Wow.exe`) from the system's process list, without opening or touching any program, and compares those names with the names of the program files in your game folder. On macOS it reads from `ps` where the program file of each running program of your own user lies, and checks whether one lies inside your game folder. It reads nothing else of other programs (no window titles, no command lines, nothing they do), uses that list only for this comparison, and never stores or sends it. It writes only the addon's own data file. **Updates.** To keep itself up to date it asks GitHub (`api.github.com`) a few times a day whether there is a newer release of this repository, and downloads it from GitHub when there is. Nothing about you is sent with that request beyond what any download reveals (your IP address and the program's version). It checks the download against the checksum published with the release before installing it. Turn this off under Settings, "Install updates automatically".
 
